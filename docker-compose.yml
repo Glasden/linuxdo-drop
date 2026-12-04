@@ -1,0 +1,19 @@
+services:
+  cdk:
+    build: .
+    container_name: cdk
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    # 请先执行 `cp config.env.example config.env` 并填写配置
+    env_file:
+      - ./config.env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      DB_PATH: "/data/cdk.sqlite"
+    volumes:
+      - cdk-data:/data
+
+volumes:
+  cdk-data:

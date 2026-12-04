@@ -1,0 +1,41 @@
+{
+  "name": "linuxdo-drop",
+  "private": true,
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Glasden/linuxdo-drop.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev --infer-origin-from-routes=false",
+    "deploy": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply cdk --local",
+    "db:migrate:remote": "wrangler d1 migrations apply cdk --remote",
+    "build:local": "node server/build.mjs",
+    "start:local": "node dist/server.mjs",
+    "dev:local": "npm run build:local && node dist/server.mjs",
+    "migrate:local": "npm run build:local && node dist/migrate.mjs",
+    "config:sync": "node scripts/sync-config.mjs",
+    "typecheck": "tsc --noEmit",
+    "typecheck:local": "tsc -p tsconfig.server.json --noEmit",
+    "test": "vitest run",
+    "test:local": "vitest run --config vitest.local.config.ts",
+    "cf-typegen": "wrangler types --include-env=false",
+    "vendor": "node scripts/vendor.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@fontsource-variable/archivo": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "esbuild": "^0.28.1",
+    "subset-font": "^2.10.0",
+    "three": "^0.187.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.170.0"
+  }
+}

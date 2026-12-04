@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cdk",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": true,
+  // 推荐使用 config.env + `npm run config:sync` 生成本地忽略的 wrangler.local.jsonc 来填写
+  // 个人 D1 database_id、自定义域名 routes 与站点变量；也可以直接按需修改本文件。
+  // 自定义路由示例（配合优选 IP 时使用 Worker 路由而非 Custom Domain）：
+  // "routes": [{ "pattern": "cdk.example.com/*", "zone_name": "example.com" }],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // API、登录和论坛卡片走 Worker，静态文件直接由 Assets 返回（不占 Worker 请求额度）
+    "run_worker_first": ["/api/*", "/auth/*", "/card/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cdk",
+      // 占位 UUID（供本地开发与测试使用）；部署前请通过 config.env + `npm run config:sync`
+      // 生成 wrangler.local.jsonc，或替换为 `npx wrangler d1 create cdk` 返回的真实 database_id
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    // 逗号分隔的 LINUX DO 用户 id，这些用户可以进入 /admin
+    "ADMIN_USER_IDS": "",
+    "SITE_NAME": "LINUX DO Drop",
+    "SITE_SUBTITLE": "每一颗都是一份福利",
+    "SITE_FOOTER": "LINUX DO 网友福利站",
+    "CARD_BRAND": "LINUX DO · DROP"
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "observability": { "enabled": true }
+}
