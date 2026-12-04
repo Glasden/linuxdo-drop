@@ -211,6 +211,8 @@ a.card:hover .go { background: var(--fg); color: var(--bg); border-color: var(--
 .foot { position: relative; z-index: 1; padding: clamp(48px, 9vw, 130px) var(--pad) 22px; transition: opacity .4s; }
 .foot-big { font-size: clamp(56px, 15.5vw, 260px); line-height: .95; font-weight: 800; letter-spacing: -.04em; color: transparent; -webkit-text-stroke: 1.5px var(--line); white-space: nowrap; user-select: none; }
 .foot-row { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.foot-link { color: var(--fg-3); text-decoration: none; transition: color .25s; }
+.foot-link:hover, .foot-link:focus-visible { color: var(--fg); text-decoration: underline; }
 :root[data-theme="room"] .foot { display: none; }
 
 /* ---------------- 活动页：走进视窗里面 ---------------- */
