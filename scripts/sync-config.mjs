@@ -209,6 +209,9 @@ function formatDevVars(cfg) {
   if (cfg.LDC_API_BASE?.trim()) {
     lines.push(`LDC_API_BASE=${JSON.stringify(cfg.LDC_API_BASE.trim())}`);
   }
+  if (cfg.LDC_HOLD_GRACE_MINUTES?.trim()) {
+    lines.push(`LDC_HOLD_GRACE_MINUTES=${JSON.stringify(cfg.LDC_HOLD_GRACE_MINUTES.trim())}`);
+  }
   lines.push("");
   return lines.join("\n");
 }
@@ -267,6 +270,12 @@ function buildWranglerConfig(template, cfg) {
     vars.LDC_API_BASE = cfg.LDC_API_BASE.trim();
   } else {
     delete vars.LDC_API_BASE;
+  }
+
+  if (cfg.LDC_HOLD_GRACE_MINUTES?.trim()) {
+    vars.LDC_HOLD_GRACE_MINUTES = cfg.LDC_HOLD_GRACE_MINUTES.trim();
+  } else {
+    delete vars.LDC_HOLD_GRACE_MINUTES;
   }
 
   result.vars = vars;

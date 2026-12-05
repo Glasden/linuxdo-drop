@@ -1,9 +1,11 @@
+import { LDC_HOLD_MAX_MINUTES, LDC_HOLD_MIN_MINUTES, getLdcConfig } from "./config";
 import { HttpError, empty, invalidInput, isObject, json, notFound, requireObject } from "./http";
 import { formatCode, normalizeAnswer, randomCode, randomSlug } from "./inputs";
 import {
   LDC_MAX_COUNT, LDC_MAX_TOTAL_CENTS, LDC_MIN_COUNT, RECLAIMED_CENTS_SQL, STALE_PENDING_MS,
-  applyPayoutResult, buildRemark, distributeLdc, formatLdcDisplay, generateLdcSlots,
-  isLdcConfigured, ldcUnconfiguredError, markStalePendingClaim,
+  activeHoldPredicate, applyPayoutResult, buildRemark, distributeLdc, expiredHoldPredicate,
+  formatLdcDisplay, generateLdcSlots, isLdcConfigured, ldcUnconfiguredError,
+  markStalePendingClaim, releaseExpiredLdcHolds, releasePendingLdcClaim,
 } from "./ldc";
 import {
   campaignStatus, type CampaignRow, type CampaignStyle, type CampaignType, type Env,
@@ -26,6 +28,7 @@ interface AdminCampaignRow extends CampaignRow {
   ldc_uncertain_count: number;
   ldc_cancelled_cents: number;
   ldc_cancelled_count: number;
+  ldc_held_count: number;
 }
 
 interface CampaignInput {
@@ -38,6 +41,7 @@ interface CampaignInput {
   ldc_split_mode: LdcSplitMode | null;
   ldc_total_cents: number | null;
   ldc_count: number | null;
+  ldc_hold_minutes: number | null;
   question: string | null;
   answers: string[];
   min_trust_level: number;
@@ -63,25 +67,28 @@ const ADMIN_CAMPAIGNS = `
     COALESCE(cl.ldc_uncertain_cents, 0) AS ldc_uncertain_cents,
     COALESCE(cl.ldc_uncertain_count, 0) AS ldc_uncertain_count,
     COALESCE(cl.ldc_cancelled_cents, 0) AS ldc_cancelled_cents,
-    COALESCE(cl.ldc_cancelled_count, 0) AS ldc_cancelled_count
+    COALESCE(cl.ldc_cancelled_count, 0) AS ldc_cancelled_count,
+    COALESCE(cl.ldc_held_count, 0) AS ldc_held_count
   FROM campaigns c
   LEFT JOIN (
-    SELECT campaign_id,
+    SELECT c2.campaign_id,
       COUNT(*) AS claims_total,
-      SUM(CASE WHEN prize_id IS NOT NULL THEN 1 ELSE 0 END) AS prizes_claimed,
-      SUM(CASE WHEN cdk_id IS NOT NULL THEN 1 ELSE 0 END) AS cdks_used,
-      SUM(CASE WHEN payout_status = 'paid' THEN ldc_amount_cents ELSE 0 END) AS ldc_paid_cents,
-      SUM(CASE WHEN payout_status = 'paid' THEN 1 ELSE 0 END) AS ldc_paid_count,
-      SUM(CASE WHEN payout_status = 'pending' THEN ldc_amount_cents ELSE 0 END) AS ldc_pending_cents,
-      SUM(CASE WHEN payout_status = 'pending' THEN 1 ELSE 0 END) AS ldc_pending_count,
-      SUM(CASE WHEN payout_status = 'failed' THEN ldc_amount_cents ELSE 0 END) AS ldc_failed_cents,
-      SUM(CASE WHEN payout_status = 'failed' THEN 1 ELSE 0 END) AS ldc_failed_count,
-      SUM(CASE WHEN payout_status = 'uncertain' THEN ldc_amount_cents ELSE 0 END) AS ldc_uncertain_cents,
-      SUM(CASE WHEN payout_status = 'uncertain' THEN 1 ELSE 0 END) AS ldc_uncertain_count,
-      SUM(CASE WHEN payout_status = 'cancelled' THEN ldc_amount_cents ELSE 0 END) AS ldc_cancelled_cents,
-      SUM(CASE WHEN payout_status = 'cancelled' THEN 1 ELSE 0 END) AS ldc_cancelled_count
-    FROM claims
-    GROUP BY campaign_id
+      SUM(CASE WHEN c2.prize_id IS NOT NULL THEN 1 ELSE 0 END) AS prizes_claimed,
+      SUM(CASE WHEN c2.cdk_id IS NOT NULL THEN 1 ELSE 0 END) AS cdks_used,
+      SUM(CASE WHEN c2.payout_status = 'paid' THEN c2.ldc_amount_cents ELSE 0 END) AS ldc_paid_cents,
+      SUM(CASE WHEN c2.payout_status = 'paid' THEN 1 ELSE 0 END) AS ldc_paid_count,
+      SUM(CASE WHEN c2.payout_status = 'pending' THEN c2.ldc_amount_cents ELSE 0 END) AS ldc_pending_cents,
+      SUM(CASE WHEN c2.payout_status = 'pending' THEN 1 ELSE 0 END) AS ldc_pending_count,
+      SUM(CASE WHEN c2.payout_status = 'failed' THEN c2.ldc_amount_cents ELSE 0 END) AS ldc_failed_cents,
+      SUM(CASE WHEN c2.payout_status = 'failed' THEN 1 ELSE 0 END) AS ldc_failed_count,
+      SUM(CASE WHEN c2.payout_status = 'uncertain' THEN c2.ldc_amount_cents ELSE 0 END) AS ldc_uncertain_cents,
+      SUM(CASE WHEN c2.payout_status = 'uncertain' THEN 1 ELSE 0 END) AS ldc_uncertain_count,
+      SUM(CASE WHEN c2.payout_status = 'cancelled' THEN c2.ldc_amount_cents ELSE 0 END) AS ldc_cancelled_cents,
+      SUM(CASE WHEN c2.payout_status = 'cancelled' THEN 1 ELSE 0 END) AS ldc_cancelled_count,
+      SUM(CASE WHEN ${activeHoldPredicate("c2", "?1")} THEN 1 ELSE 0 END) AS ldc_held_count
+    FROM claims c2
+    WHERE NOT ${expiredHoldPredicate("c2", "?1")}
+    GROUP BY c2.campaign_id
   ) cl ON cl.campaign_id = c.id
 `;
 
@@ -96,6 +103,7 @@ function campaignInput(row: CampaignRow): CampaignInput {
     ldc_split_mode: row.ldc_split_mode,
     ldc_total_cents: row.ldc_total_cents,
     ldc_count: row.ldc_count,
+    ldc_hold_minutes: row.ldc_hold_minutes,
     question: row.question,
     answers: JSON.parse(row.answers) as string[],
     min_trust_level: row.min_trust_level,
@@ -106,7 +114,7 @@ function campaignInput(row: CampaignRow): CampaignInput {
   };
 }
 
-function adminCampaign(row: AdminCampaignRow, now: number) {
+function adminCampaign(row: AdminCampaignRow, now: number, defaultHoldMinutes: number) {
   const isLdc = row.reward_type === "ldc";
   const claimedCents =
     row.ldc_paid_cents +
@@ -114,6 +122,10 @@ function adminCampaign(row: AdminCampaignRow, now: number) {
     row.ldc_failed_cents +
     row.ldc_uncertain_cents +
     row.ldc_cancelled_cents;
+  const unclaimedCents = isLdc ? Math.max(0, row.ldc_total_cents! - claimedCents) : 0;
+  const effectiveReclaimedCents = isLdc && row.closed_at !== null
+    ? unclaimedCents + row.ldc_cancelled_cents
+    : row.reclaimed_cents;
   return {
     id: row.id,
     slug: row.slug,
@@ -134,6 +146,9 @@ function adminCampaign(row: AdminCampaignRow, now: number) {
     status: campaignStatus(row, now),
     created_at: row.created_at,
     updated_at: row.updated_at,
+    ldc_hold_minutes: isLdc ? row.ldc_hold_minutes : null,
+    ldc_effective_hold_minutes: isLdc ? (row.ldc_hold_minutes ?? defaultHoldMinutes) : null,
+    ldc_held_count: isLdc ? row.ldc_held_count : 0,
     ldc: isLdc
       ? {
         split_mode: row.ldc_split_mode!,
@@ -161,8 +176,8 @@ function adminCampaign(row: AdminCampaignRow, now: number) {
           uncertain_count: row.ldc_uncertain_count,
           cancelled_cents: row.ldc_cancelled_cents,
           cancelled_count: row.ldc_cancelled_count,
-          unclaimed_cents: Math.max(0, row.ldc_total_cents! - claimedCents),
-          reclaimed_cents: row.reclaimed_cents,
+          unclaimed_cents: unclaimedCents,
+          reclaimed_cents: effectiveReclaimedCents,
         }
         : null,
     },
@@ -213,6 +228,7 @@ function validateCampaign(body: Record<string, unknown>): CampaignInput {
   let ldcSplitMode: LdcSplitMode | null = null;
   let ldcTotalCents: number | null = null;
   let ldcCount: number | null = null;
+  let ldcHoldMinutes: number | null = null;
   if (rewardType === "ldc") {
     if (body.ldc_split_mode !== "fixed" && body.ldc_split_mode !== "random") {
       throw invalidInput("ldc_split_mode", "请选择 fixed 或 random。");
@@ -228,6 +244,20 @@ function validateCampaign(body: Record<string, unknown>): CampaignInput {
     if (body.ldc_split_mode === "fixed" && body.ldc_total_cents % body.ldc_count !== 0) {
       throw invalidInput("ldc_total_cents", "定额红包总金额必须能被份数整除。");
     }
+    if (body.ldc_hold_minutes !== undefined && body.ldc_hold_minutes !== null && body.ldc_hold_minutes !== "") {
+      if (
+        typeof body.ldc_hold_minutes !== "number" ||
+        !Number.isInteger(body.ldc_hold_minutes) ||
+        body.ldc_hold_minutes < LDC_HOLD_MIN_MINUTES ||
+        body.ldc_hold_minutes > LDC_HOLD_MAX_MINUTES
+      ) {
+        throw invalidInput(
+          "ldc_hold_minutes",
+          `请输入 ${LDC_HOLD_MIN_MINUTES} 至 ${LDC_HOLD_MAX_MINUTES} 的整数，或留空使用默认宽限期。`,
+        );
+      }
+      ldcHoldMinutes = body.ldc_hold_minutes;
+    }
     ldcSplitMode = body.ldc_split_mode;
     ldcTotalCents = body.ldc_total_cents;
     ldcCount = body.ldc_count;
@@ -240,6 +270,9 @@ function validateCampaign(body: Record<string, unknown>): CampaignInput {
     }
     if (body.ldc_count !== undefined && body.ldc_count !== null) {
       throw invalidInput("ldc_count", "奖品池活动不能设置 LDC 红包参数。");
+    }
+    if (body.ldc_hold_minutes !== undefined && body.ldc_hold_minutes !== null) {
+      throw invalidInput("ldc_hold_minutes", "奖品池活动不能设置 LDC 红包参数。");
     }
   }
 
@@ -271,6 +304,7 @@ function validateCampaign(body: Record<string, unknown>): CampaignInput {
   return {
     slug, title, description, type, style, reward_type: rewardType,
     ldc_split_mode: ldcSplitMode, ldc_total_cents: ldcTotalCents, ldc_count: ldcCount,
+    ldc_hold_minutes: ldcHoldMinutes,
     question, answers, min_trust_level: minTrust,
     starts_at: starts, ends_at: ends,
     published: booleanField(body.published, "published", false),
@@ -284,7 +318,7 @@ function inputBindings(input: CampaignInput, slug: string) {
     input.ldc_split_mode, input.ldc_total_cents, input.ldc_count,
     input.question, JSON.stringify(input.answers),
     input.min_trust_level, input.starts_at, input.ends_at,
-    Number(input.published), Number(input.listed),
+    Number(input.published), Number(input.listed), input.ldc_hold_minutes,
   ];
 }
 
@@ -302,27 +336,32 @@ async function baseCampaign(db: D1Database, id: number): Promise<CampaignRow> {
   return row;
 }
 
-function loadAdminCampaignRow(db: D1Database, id: number): Promise<AdminCampaignRow | null> {
-  return db.prepare(ADMIN_CAMPAIGNS + " WHERE c.id = ?").bind(id).first<AdminCampaignRow>();
+function loadAdminCampaignRow(db: D1Database, id: number, now = Date.now()): Promise<AdminCampaignRow | null> {
+  return db.prepare(ADMIN_CAMPAIGNS + " WHERE c.id = ?2").bind(now, id).first<AdminCampaignRow>();
 }
 
 export async function listAdminCampaigns(env: Env): Promise<Response> {
+  const now = Date.now();
+  const defaultHoldMinutes = getLdcConfig(env).holdGraceMinutes;
   const { results } = await env.DB.prepare(
     ADMIN_CAMPAIGNS + " ORDER BY c.created_at DESC, c.id DESC LIMIT 5000",
-  ).all<AdminCampaignRow>();
-  const now = Date.now();
+  ).bind(now).all<AdminCampaignRow>();
   return json({
-    campaigns: results.map((row) => adminCampaign(row, now)),
+    campaigns: results.map((row) => adminCampaign(row, now, defaultHoldMinutes)),
     ldc_configured: isLdcConfigured(env),
+    default_ldc_hold_minutes: defaultHoldMinutes,
   });
 }
 
 export async function getAdminCampaign(env: Env, id: number, status = 200): Promise<Response> {
-  const row = await loadAdminCampaignRow(env.DB, id);
+  const now = Date.now();
+  const row = await loadAdminCampaignRow(env.DB, id, now);
   if (!row) throw notFound();
+  const defaultHoldMinutes = getLdcConfig(env).holdGraceMinutes;
   return json({
-    campaign: adminCampaign(row, Date.now()),
+    campaign: adminCampaign(row, now, defaultHoldMinutes),
     ldc_configured: isLdcConfigured(env),
+    default_ldc_hold_minutes: defaultHoldMinutes,
   }, status);
 }
 
@@ -343,9 +382,9 @@ export async function createCampaign(env: Env, body: unknown): Promise<Response>
               slug, title, description, type, style, reward_type,
               ldc_split_mode, ldc_total_cents, ldc_count,
               question, answers, min_trust_level, starts_at, ends_at,
-              published, listed, created_at, updated_at
+              published, listed, ldc_hold_minutes, created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
             RETURNING id
           `).bind(...inputBindings(input, slug), now),
           db.prepare(`
@@ -374,9 +413,9 @@ export async function createCampaign(env: Env, body: unknown): Promise<Response>
         slug, title, description, type, style, reward_type,
         ldc_split_mode, ldc_total_cents, ldc_count,
         question, answers, min_trust_level, starts_at, ends_at,
-        published, listed, created_at, updated_at
+        published, listed, ldc_hold_minutes, created_at, updated_at
       )
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
       ON CONFLICT (slug) DO NOTHING RETURNING id
     `).bind(...inputBindings(input, slug), now).first<number>("id");
     if (id !== null) return getAdminCampaign(env, id, 201);
@@ -409,10 +448,15 @@ export async function updateCampaign(env: Env, id: number, body: unknown): Promi
     }
 
     if (stored.reward_type === "ldc" && ldcChanged) {
-      const claimsCount = await db.prepare("SELECT COUNT(*) AS n FROM claims WHERE campaign_id = ?")
+      let claimsCount = await db.prepare("SELECT COUNT(*) AS n FROM claims WHERE campaign_id = ?")
         .bind(id).first<number>("n");
       if ((claimsCount ?? 0) > 0) {
-        throw new HttpError(409, "ldc_config_locked", "已有用户领取，红包金额与份数配置已锁定。");
+        await releaseExpiredLdcHolds(db, Date.now(), id);
+        claimsCount = await db.prepare("SELECT COUNT(*) AS n FROM claims WHERE campaign_id = ?")
+          .bind(id).first<number>("n");
+        if ((claimsCount ?? 0) > 0) {
+          throw new HttpError(409, "ldc_config_locked", "已有用户领取，红包金额与份数配置已锁定。");
+        }
       }
     }
 
@@ -444,9 +488,9 @@ export async function updateCampaign(env: Env, id: number, body: unknown): Promi
             UPDATE campaigns SET slug = ?1, title = ?2, description = ?3, type = ?4, style = ?5,
               reward_type = ?6, ldc_split_mode = ?7, ldc_total_cents = ?8, ldc_count = ?9,
               question = ?10, answers = ?11, min_trust_level = ?12, starts_at = ?13, ends_at = ?14,
-              published = ?15, listed = ?16, updated_at = ?17, revision = revision + 1
-            WHERE id = ?18 AND revision = ?19 AND closed_at IS NULL
-              AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?18)
+              published = ?15, listed = ?16, ldc_hold_minutes = ?17, updated_at = ?18, revision = revision + 1
+            WHERE id = ?19 AND revision = ?20 AND closed_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?19)
             RETURNING id
           `).bind(...inputBindings(input, slug), now, id, stored.revision),
         ]);
@@ -459,8 +503,8 @@ export async function updateCampaign(env: Env, id: number, body: unknown): Promi
           UPDATE campaigns SET slug = ?1, title = ?2, description = ?3, type = ?4, style = ?5,
             reward_type = ?6, ldc_split_mode = ?7, ldc_total_cents = ?8, ldc_count = ?9,
             question = ?10, answers = ?11, min_trust_level = ?12, starts_at = ?13, ends_at = ?14,
-            published = ?15, listed = ?16, updated_at = ?17, revision = revision + 1
-          WHERE id = ?18 AND revision = ?19${openClause}
+            published = ?15, listed = ?16, ldc_hold_minutes = ?17, updated_at = ?18, revision = revision + 1
+          WHERE id = ?19 AND revision = ?20${openClause}
           RETURNING id
         `).bind(...inputBindings(input, slug), now, id, stored.revision).first<number>("id");
         if (updated !== null) return getAdminCampaign(env, id);
@@ -475,13 +519,19 @@ export async function updateCampaign(env: Env, id: number, body: unknown): Promi
 export async function deleteCampaign(db: D1Database, id: number): Promise<Response> {
   const stored = await baseCampaign(db, id);
   if (stored.reward_type === "ldc") {
-    const [, , , , deleted] = await db.batch([
+    const runDelete = () => db.batch([
       db.prepare("DELETE FROM attempts WHERE campaign_id = ?1 AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?1)").bind(id),
       db.prepare("DELETE FROM prizes WHERE campaign_id = ?1 AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?1)").bind(id),
       db.prepare("DELETE FROM cdks WHERE campaign_id = ?1 AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?1)").bind(id),
       db.prepare("DELETE FROM ldc_slots WHERE campaign_id = ?1 AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?1)").bind(id),
+      db.prepare("DELETE FROM ldc_hold_releases WHERE campaign_id = ?1 AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?1)").bind(id),
       db.prepare("DELETE FROM campaigns WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM claims WHERE campaign_id = ?1)").bind(id),
     ]);
+    let [, , , , , deleted] = await runDelete();
+    if (deleted.meta.changes === 0) {
+      await releaseExpiredLdcHolds(db, Date.now(), id);
+      [, , , , , deleted] = await runDelete();
+    }
     if (deleted.meta.changes === 0) {
       const stillThere = await db.prepare("SELECT id FROM campaigns WHERE id = ?").bind(id).first();
       if (stillThere) {
@@ -492,12 +542,13 @@ export async function deleteCampaign(db: D1Database, id: number): Promise<Respon
     return empty();
   }
 
-  const [, , , , , deleted] = await db.batch([
+  const [, , , , , , deleted] = await db.batch([
     db.prepare("DELETE FROM claims WHERE campaign_id = ?").bind(id),
     db.prepare("DELETE FROM attempts WHERE campaign_id = ?").bind(id),
     db.prepare("DELETE FROM prizes WHERE campaign_id = ?").bind(id),
     db.prepare("DELETE FROM cdks WHERE campaign_id = ?").bind(id),
     db.prepare("DELETE FROM ldc_slots WHERE campaign_id = ?").bind(id),
+    db.prepare("DELETE FROM ldc_hold_releases WHERE campaign_id = ?").bind(id),
     db.prepare("DELETE FROM campaigns WHERE id = ?").bind(id),
   ]);
   if (deleted.meta.changes === 0) throw notFound();
@@ -511,11 +562,13 @@ export async function closeCampaign(env: Env, id: number): Promise<Response> {
     throw new HttpError(400, "wrong_reward_type", "只有 LDC 红包活动支持结束并收回余量。");
   }
   const now = Date.now();
+  const defaultHoldMinutes = getLdcConfig(env).holdGraceMinutes;
+  await releaseExpiredLdcHolds(db, now, id);
   if (stored.closed_at !== null) {
-    const row = await loadAdminCampaignRow(db, id);
+    const row = await loadAdminCampaignRow(db, id, now);
     if (!row) throw notFound();
     return json({
-      campaign: adminCampaign(row, now),
+      campaign: adminCampaign(row, now, defaultHoldMinutes),
       reclaimed_cents: row.reclaimed_cents,
       already_closed: true,
     });
@@ -532,10 +585,10 @@ export async function closeCampaign(env: Env, id: number): Promise<Response> {
     RETURNING reclaimed_cents
   `).bind(id, now).first<{ reclaimed_cents: number }>();
 
-  const row = await loadAdminCampaignRow(db, id);
+  const row = await loadAdminCampaignRow(db, id, now);
   if (!row) throw notFound();
   return json({
-    campaign: adminCampaign(row, now),
+    campaign: adminCampaign(row, now, defaultHoldMinutes),
     reclaimed_cents: row.reclaimed_cents,
     already_closed: closed === null,
   });
@@ -628,11 +681,14 @@ interface CdkRow {
 
 export async function listCdks(db: D1Database, campaignId: number): Promise<Response> {
   await baseCampaign(db, campaignId);
+  const now = Date.now();
   const { results } = await db.prepare(`
     SELECT k.id, k.code, cl.claimed_at AS used_at, u.id AS user_id, u.username
-    FROM cdks k LEFT JOIN claims cl ON cl.cdk_id = k.id LEFT JOIN users u ON u.id = cl.user_id
-    WHERE k.campaign_id = ? ORDER BY k.id LIMIT 5000
-  `).bind(campaignId).all<CdkRow>();
+    FROM cdks k
+    LEFT JOIN claims cl ON cl.cdk_id = k.id AND NOT ${expiredHoldPredicate("cl", "?2")}
+    LEFT JOIN users u ON u.id = cl.user_id
+    WHERE k.campaign_id = ?1 ORDER BY k.id LIMIT 5000
+  `).bind(campaignId, now).all<CdkRow>();
   return json({
     cdks: results.map((row) => ({
       id: row.id,
@@ -669,15 +725,26 @@ export async function addCdks(db: D1Database, campaignId: number, body: unknown)
 }
 
 export async function deleteCdk(db: D1Database, campaignId: number, cdkId: number): Promise<Response> {
-  await baseCampaign(db, campaignId);
-  const deleted = await db.prepare(`
+  const campaign = await baseCampaign(db, campaignId);
+  const runDelete = () => db.prepare(`
     DELETE FROM cdks WHERE campaign_id = ? AND id = ?
       AND NOT EXISTS (SELECT 1 FROM claims WHERE cdk_id = cdks.id)
   `).bind(campaignId, cdkId).run();
+  let deleted = await runDelete();
+  if (deleted.meta.changes === 0 && campaign.reward_type === "ldc") {
+    await releaseExpiredLdcHolds(db, Date.now(), campaignId);
+    deleted = await runDelete();
+  }
   if (deleted.meta.changes === 0) {
     const used = await db.prepare("SELECT id FROM claims WHERE campaign_id = ? AND cdk_id = ?")
       .bind(campaignId, cdkId).first();
     if (used) throw new HttpError(409, "code_used", "已使用的 CDK 不能删除。");
+    deleted = await runDelete();
+    if (deleted.meta.changes === 0) {
+      const stillUsed = await db.prepare("SELECT id FROM claims WHERE campaign_id = ? AND cdk_id = ?")
+        .bind(campaignId, cdkId).first();
+      if (stillUsed) throw new HttpError(409, "code_used", "已使用的 CDK 不能删除。");
+    }
   }
   return empty();
 }
@@ -687,6 +754,7 @@ interface AdminClaimRow {
   campaign_id: number;
   campaign_title: string;
   reward_type: RewardType;
+  ldc_hold_minutes: number | null;
   user_id: number;
   username: string;
   name: string;
@@ -700,6 +768,8 @@ interface AdminClaimRow {
   payout_error_code: string | null;
   payout_attempts: number;
   payout_started_at: number | null;
+  hold_expires_at: number | null;
+  hold_exempt: 0 | 1;
   paid_at: number | null;
   cdk_code: string | null;
   ip: string | null;
@@ -707,11 +777,11 @@ interface AdminClaimRow {
 }
 
 const ADMIN_CLAIM_SELECT = `
-  SELECT cl.id, cl.campaign_id, c.title AS campaign_title, c.reward_type,
+  SELECT cl.id, cl.campaign_id, c.title AS campaign_title, c.reward_type, c.ldc_hold_minutes,
     u.id AS user_id, u.username, u.name, u.trust_level,
     p.content AS prize_content, cl.ldc_amount_cents, cl.payout_status,
     cl.out_trade_no, cl.ldc_trade_no, cl.payout_error, cl.payout_error_code,
-    cl.payout_attempts, cl.payout_started_at, cl.paid_at,
+    cl.payout_attempts, cl.payout_started_at, cl.hold_expires_at, cl.hold_exempt, cl.paid_at,
     k.code AS cdk_code, cl.ip, cl.claimed_at
   FROM claims cl
   JOIN campaigns c ON c.id = cl.campaign_id
@@ -734,6 +804,13 @@ function formatAdminClaim(row: AdminClaimRow) {
     payout_error: isLdc ? row.payout_error : null,
     payout_error_code: isLdc ? row.payout_error_code : null,
     payout_attempts: row.payout_attempts,
+    hold_expires_at:
+      isLdc &&
+      row.payout_status === "failed" &&
+      row.payout_error_code === "recipient_not_found" &&
+      row.hold_exempt === 0
+        ? row.hold_expires_at
+        : null,
     paid_at: isLdc ? row.paid_at : null,
     cdk_code: row.cdk_code === null ? null : formatCode(row.cdk_code),
     ip: row.ip,
@@ -747,10 +824,16 @@ function loadAdminClaim(db: D1Database, claimId: number): Promise<AdminClaimRow 
 
 export async function listAdminClaims(db: D1Database, campaignId: number): Promise<Response> {
   await baseCampaign(db, campaignId);
+  const now = Date.now();
   const { results } = await db.prepare(
-    ADMIN_CLAIM_SELECT + " WHERE cl.campaign_id = ? ORDER BY cl.claimed_at DESC, cl.id DESC LIMIT 5000",
-  ).bind(campaignId).all<AdminClaimRow>();
+    ADMIN_CLAIM_SELECT +
+    ` WHERE cl.campaign_id = ?1 AND NOT ${expiredHoldPredicate("cl", "?2")} ORDER BY cl.claimed_at DESC, cl.id DESC LIMIT 5000`,
+  ).bind(campaignId, now).all<AdminClaimRow>();
   return json({ claims: results.map(formatAdminClaim) });
+}
+
+function adminHoldExpiredError(): HttpError {
+  return new HttpError(409, "hold_expired", "该笔预留已超时并释放回奖池。");
 }
 
 export async function retryAdminClaimPayout(env: Env, claimId: number, body: unknown): Promise<Response> {
@@ -771,6 +854,10 @@ export async function retryAdminClaimPayout(env: Env, claimId: number, body: unk
   }
 
   const now = Date.now();
+  await releaseExpiredLdcHolds(db, now, row.campaign_id);
+  row = await loadAdminClaim(db, claimId);
+  if (!row) throw adminHoldExpiredError();
+
   if (row.payout_status === "pending") {
     const startedAt = row.payout_started_at ?? row.claimed_at;
     if (now - startedAt >= STALE_PENDING_MS) {
@@ -800,20 +887,35 @@ export async function retryAdminClaimPayout(env: Env, claimId: number, body: unk
     throw ldcUnconfiguredError();
   }
 
-  const locked = await db.prepare(`
+  const isHoldExempt = row.hold_exempt === 1;
+  const prevHoldExpiresAt = row.hold_expires_at;
+
+  const attempt = await db.prepare(`
     UPDATE claims
     SET payout_status = 'pending',
         payout_attempts = payout_attempts + 1,
         payout_started_at = ?2,
         payout_error = NULL,
         payout_error_code = NULL
-    WHERE id = ?1 AND payout_status IN ('failed', ?3)
-    RETURNING id
-  `).bind(row.id, now, force ? "uncertain" : "failed").first<number>("id");
+    WHERE id = ?1
+      AND payout_status IN ('failed', ?3)
+      AND (payout_status = 'uncertain' OR payout_error_code IS NOT 'recipient_not_found' OR hold_exempt = 1 OR hold_expires_at IS NULL OR hold_expires_at > ?2)
+    RETURNING payout_attempts
+  `).bind(row.id, now, force ? "uncertain" : "failed").first<number>("payout_attempts");
 
-  if (locked === null) {
+  if (attempt === null) {
     const fresh = await loadAdminClaim(db, claimId);
-    if (!fresh) throw notFound();
+    if (!fresh) throw adminHoldExpiredError();
+    if (
+      fresh.hold_exempt === 0 &&
+      fresh.payout_status === "failed" &&
+      fresh.payout_error_code === "recipient_not_found" &&
+      fresh.hold_expires_at !== null &&
+      fresh.hold_expires_at <= Date.now()
+    ) {
+      await releaseExpiredLdcHolds(db, Date.now(), fresh.campaign_id);
+      throw adminHoldExpiredError();
+    }
     return handleBlockedStatus(fresh);
   }
 
@@ -824,10 +926,32 @@ export async function retryAdminClaimPayout(env: Env, claimId: number, body: unk
     outTradeNo: row.out_trade_no!,
     remark: buildRemark(row.campaign_title),
   });
-  await applyPayoutResult(db, row.id, result);
+  const finishedAt = Date.now();
+  let holdExpiresAt: number | null = null;
+  if (result.status === "failed" && result.errorCode === "recipient_not_found" && !isHoldExempt) {
+    if (prevHoldExpiresAt !== null && finishedAt >= prevHoldExpiresAt) {
+      const released = await releasePendingLdcClaim(db, row.id, row.campaign_id, attempt, finishedAt);
+      if (released) throw adminHoldExpiredError();
+    }
+    if (prevHoldExpiresAt === null) {
+      const priorRelease = await db.prepare(
+        "SELECT release_count FROM ldc_hold_releases WHERE campaign_id = ?1 AND user_id = ?2",
+      ).bind(row.campaign_id, row.user_id).first<{ release_count: number }>();
+      if (priorRelease !== null) {
+        const released = await releasePendingLdcClaim(db, row.id, row.campaign_id, attempt, finishedAt);
+        if (released) throw adminHoldExpiredError();
+      }
+    }
+    const holdMinutes = row.ldc_hold_minutes ?? getLdcConfig(env).holdGraceMinutes;
+    holdExpiresAt = prevHoldExpiresAt ?? (finishedAt + holdMinutes * 60_000);
+  }
+  const applied = await applyPayoutResult(db, row.id, result, { now: finishedAt, holdExpiresAt, attempt });
   const updated = await loadAdminClaim(db, claimId);
-  if (!updated) throw notFound();
-  return json({ claim: formatAdminClaim(updated), already_paid: false });
+  if (!updated) throw adminHoldExpiredError();
+  return json({
+    claim: formatAdminClaim(updated),
+    already_paid: !applied && updated.payout_status === "paid",
+  });
 }
 
 export async function resolveAdminClaim(db: D1Database, claimId: number, body: unknown): Promise<Response> {
@@ -852,6 +976,10 @@ export async function resolveAdminClaim(db: D1Database, claimId: number, body: u
   }
 
   const now = Date.now();
+  await releaseExpiredLdcHolds(db, now, row.campaign_id);
+  row = await loadAdminClaim(db, claimId);
+  if (!row) throw adminHoldExpiredError();
+
   if (row.payout_status === "pending") {
     const startedAt = row.payout_started_at ?? row.claimed_at;
     if (now - startedAt >= STALE_PENDING_MS) {
@@ -882,12 +1010,13 @@ export async function resolveAdminClaim(db: D1Database, claimId: number, body: u
           ldc_trade_no = COALESCE(?2, ldc_trade_no),
           paid_at = ?3,
           payout_error = NULL,
-          payout_error_code = NULL
+          payout_error_code = NULL,
+          hold_expires_at = NULL
       WHERE id = ?1 AND payout_status IN ('failed', 'uncertain')
     `).bind(row.id, tradeNo, now).run();
     if (res.meta.changes === 0) {
       const fresh = await loadAdminClaim(db, claimId);
-      if (!fresh) throw notFound();
+      if (!fresh) throw adminHoldExpiredError();
       rejectResolvedStatus(fresh);
     }
   } else {
@@ -897,6 +1026,7 @@ export async function resolveAdminClaim(db: D1Database, claimId: number, body: u
         SET payout_status = 'cancelled',
             payout_error = NULL,
             payout_error_code = NULL,
+            hold_expires_at = NULL,
             paid_at = NULL
         WHERE id = ?1 AND payout_status IN ('failed', 'uncertain')
       `).bind(row.id),
@@ -911,7 +1041,7 @@ export async function resolveAdminClaim(db: D1Database, claimId: number, body: u
     ]);
     if (updateRes.meta.changes === 0) {
       const fresh = await loadAdminClaim(db, claimId);
-      if (!fresh) throw notFound();
+      if (!fresh) throw adminHoldExpiredError();
       rejectResolvedStatus(fresh);
     }
   }

@@ -32,6 +32,25 @@ export const RECLAIMED_CENTS_SQL = `(
   ), 0)
 )`;
 
+export function expiredHoldPredicate(alias: string, nowParam: string): string {
+  return `(${alias}.payout_status = 'failed' AND ${alias}.payout_error_code = 'recipient_not_found' AND ${alias}.hold_exempt = 0 AND ${alias}.hold_expires_at IS NOT NULL AND ${alias}.hold_expires_at <= ${nowParam})`;
+}
+
+export function activeHoldPredicate(alias: string, nowParam: string): string {
+  return `(${alias}.payout_status = 'failed' AND ${alias}.payout_error_code = 'recipient_not_found' AND ${alias}.hold_exempt = 0 AND ${alias}.hold_expires_at IS NOT NULL AND ${alias}.hold_expires_at > ${nowParam})`;
+}
+
+export interface ReleaseExpiredLdcHoldsResult {
+  released: number;
+  campaignIds: number[];
+}
+
+export interface ApplyPayoutOptions {
+  now?: number;
+  holdExpiresAt?: number | null;
+  attempt?: number;
+}
+
 const encoder = new TextEncoder();
 
 function base64Utf8(value: string): string {
@@ -327,22 +346,216 @@ export async function applyPayoutResult(
   db: D1Database,
   claimId: number,
   result: DistributeResult,
-  now = Date.now(),
-): Promise<void> {
+  nowOrOptions: number | ApplyPayoutOptions = Date.now(),
+): Promise<boolean> {
+  const options: ApplyPayoutOptions = typeof nowOrOptions === "number"
+    ? { now: nowOrOptions }
+    : nowOrOptions;
+  const now = options.now ?? Date.now();
+  const attempt = options.attempt ?? null;
   if (result.status === "paid") {
-    await db.prepare(`
+    const res = await db.prepare(`
       UPDATE claims
       SET payout_status = 'paid', ldc_trade_no = ?2, paid_at = ?3,
-          payout_error = NULL, payout_error_code = NULL
+          payout_error = NULL, payout_error_code = NULL, hold_expires_at = NULL
       WHERE id = ?1 AND payout_status IN ('pending', 'uncertain')
-    `).bind(claimId, result.tradeNo, now).run();
-    return;
+        AND (?4 IS NULL OR payout_attempts = ?4)
+    `).bind(claimId, result.tradeNo, now, attempt).run();
+    return res.meta.changes > 0;
   }
-  await db.prepare(`
+  if (result.status === "failed" && result.errorCode === "recipient_not_found") {
+    const holdExpiresAt = options.holdExpiresAt ?? null;
+    const res = await db.prepare(`
+      UPDATE claims
+      SET payout_status = 'failed',
+          payout_error = ?2,
+          payout_error_code = 'recipient_not_found',
+          hold_expires_at = CASE WHEN hold_exempt = 1 THEN NULL ELSE COALESCE(hold_expires_at, ?3) END
+      WHERE id = ?1 AND payout_status = 'pending'
+        AND (?4 IS NULL OR payout_attempts = ?4)
+    `).bind(claimId, result.detail, holdExpiresAt, attempt).run();
+    return res.meta.changes > 0;
+  }
+  // Keep any existing hold_expires_at intact across non-RNF failed and uncertain transitions
+  // so a claim cannot escape or renew its original RNF deadline via retries or force-retries.
+  const res = await db.prepare(`
     UPDATE claims
     SET payout_status = ?2, payout_error = ?3, payout_error_code = ?4
     WHERE id = ?1 AND payout_status = 'pending'
-  `).bind(claimId, result.status, result.detail, result.errorCode).run();
+      AND (?5 IS NULL OR payout_attempts = ?5)
+  `).bind(claimId, result.status, result.detail, result.errorCode, attempt).run();
+  return res.meta.changes > 0;
+}
+
+export async function releaseExpiredLdcHolds(
+  db: D1Database,
+  now: number,
+  campaignId?: number,
+): Promise<ReleaseExpiredLdcHoldsResult> {
+  if (campaignId !== undefined) {
+    const [, deleted] = await db.batch([
+      db.prepare(`
+        INSERT INTO ldc_hold_releases (campaign_id, user_id, release_count, last_released_at)
+        SELECT campaign_id, user_id, 1, ?2
+        FROM claims
+        WHERE campaign_id = ?1
+          AND payout_status = 'failed'
+          AND payout_error_code = 'recipient_not_found'
+          AND hold_exempt = 0
+          AND hold_expires_at IS NOT NULL
+          AND hold_expires_at <= ?2
+        ON CONFLICT (campaign_id, user_id) DO UPDATE SET
+          release_count = release_count + 1,
+          last_released_at = excluded.last_released_at
+      `).bind(campaignId, now),
+      db.prepare(`
+        DELETE FROM claims
+        WHERE campaign_id = ?1
+          AND payout_status = 'failed'
+          AND payout_error_code = 'recipient_not_found'
+          AND hold_exempt = 0
+          AND hold_expires_at IS NOT NULL
+          AND hold_expires_at <= ?2
+        RETURNING campaign_id
+      `).bind(campaignId, now),
+      db.prepare(`
+        UPDATE campaigns
+        SET reclaimed_cents = ${RECLAIMED_CENTS_SQL},
+            updated_at = ?2,
+            revision = revision + 1
+        WHERE id = ?1
+          AND reward_type = 'ldc'
+          AND closed_at IS NOT NULL
+          AND reclaimed_cents != ${RECLAIMED_CENTS_SQL}
+      `).bind(campaignId, now),
+    ]);
+    const rows = deleted.results as Array<{ campaign_id: number }>;
+    return {
+      released: rows.length,
+      campaignIds: rows.length > 0 ? [campaignId] : [],
+    };
+  }
+
+  const [, deleted] = await db.batch([
+    db.prepare(`
+      INSERT INTO ldc_hold_releases (campaign_id, user_id, release_count, last_released_at)
+      SELECT campaign_id, user_id, 1, ?1
+      FROM claims
+      WHERE payout_status = 'failed'
+        AND payout_error_code = 'recipient_not_found'
+        AND hold_exempt = 0
+        AND hold_expires_at IS NOT NULL
+        AND hold_expires_at <= ?1
+      ON CONFLICT (campaign_id, user_id) DO UPDATE SET
+        release_count = release_count + 1,
+        last_released_at = excluded.last_released_at
+    `).bind(now),
+    db.prepare(`
+      DELETE FROM claims
+      WHERE payout_status = 'failed'
+        AND payout_error_code = 'recipient_not_found'
+        AND hold_exempt = 0
+        AND hold_expires_at IS NOT NULL
+        AND hold_expires_at <= ?1
+      RETURNING campaign_id
+    `).bind(now),
+    db.prepare(`
+      UPDATE campaigns
+      SET reclaimed_cents = ${RECLAIMED_CENTS_SQL},
+          updated_at = ?1,
+          revision = revision + 1
+      WHERE id IN (
+          SELECT r.campaign_id FROM ldc_hold_releases r WHERE r.last_released_at = ?1
+        )
+        AND reward_type = 'ldc'
+        AND closed_at IS NOT NULL
+        AND reclaimed_cents != ${RECLAIMED_CENTS_SQL}
+    `).bind(now),
+  ]);
+  const rows = deleted.results as Array<{ campaign_id: number }>;
+  const campaignIds = [...new Set(rows.map((row) => row.campaign_id))];
+  return { released: rows.length, campaignIds };
+}
+
+export async function releasePendingLdcClaim(
+  db: D1Database,
+  claimId: number,
+  campaignId: number,
+  expectedAttempt: number,
+  now: number,
+): Promise<boolean> {
+  const [, deleted] = await db.batch([
+    db.prepare(`
+      INSERT INTO ldc_hold_releases (campaign_id, user_id, release_count, last_released_at)
+      SELECT campaign_id, user_id, 1, ?3
+      FROM claims
+      WHERE id = ?1 AND payout_status = 'pending' AND payout_attempts = ?2 AND hold_exempt = 0
+      ON CONFLICT (campaign_id, user_id) DO UPDATE SET
+        release_count = release_count + 1,
+        last_released_at = excluded.last_released_at
+    `).bind(claimId, expectedAttempt, now),
+    db.prepare(`
+      DELETE FROM claims
+      WHERE id = ?1 AND payout_status = 'pending' AND payout_attempts = ?2 AND hold_exempt = 0
+      RETURNING id
+    `).bind(claimId, expectedAttempt),
+    db.prepare(`
+      UPDATE campaigns
+      SET reclaimed_cents = ${RECLAIMED_CENTS_SQL},
+          updated_at = ?2,
+          revision = revision + 1
+      WHERE id = ?1
+        AND reward_type = 'ldc'
+        AND closed_at IS NOT NULL
+        AND reclaimed_cents != ${RECLAIMED_CENTS_SQL}
+    `).bind(campaignId, now),
+  ]);
+  return deleted.results.length > 0;
+}
+
+export async function releaseUserLdcHold(
+  db: D1Database,
+  campaignId: number,
+  userId: number,
+  now: number,
+): Promise<boolean> {
+  const [, deleted] = await db.batch([
+    db.prepare(`
+      INSERT INTO ldc_hold_releases (campaign_id, user_id, release_count, last_released_at)
+      SELECT campaign_id, user_id, 1, ?3
+      FROM claims
+      WHERE campaign_id = ?1
+        AND user_id = ?2
+        AND payout_status = 'failed'
+        AND payout_error_code = 'recipient_not_found'
+        AND hold_exempt = 0
+        AND hold_expires_at IS NOT NULL
+      ON CONFLICT (campaign_id, user_id) DO UPDATE SET
+        release_count = release_count + 1,
+        last_released_at = excluded.last_released_at
+    `).bind(campaignId, userId, now),
+    db.prepare(`
+      DELETE FROM claims
+      WHERE campaign_id = ?1
+        AND user_id = ?2
+        AND payout_status = 'failed'
+        AND payout_error_code = 'recipient_not_found'
+        AND hold_exempt = 0
+        AND hold_expires_at IS NOT NULL
+      RETURNING id
+    `).bind(campaignId, userId),
+    db.prepare(`
+      UPDATE campaigns
+      SET reclaimed_cents = ${RECLAIMED_CENTS_SQL},
+          updated_at = ?2,
+          revision = revision + 1
+      WHERE id = ?1
+        AND reward_type = 'ldc'
+        AND closed_at IS NOT NULL
+        AND reclaimed_cents != ${RECLAIMED_CENTS_SQL}
+    `).bind(campaignId, now),
+  ]);
+  return deleted.results.length > 0;
 }
 
 export async function markStalePendingClaim(
@@ -365,7 +578,8 @@ export async function markStalePendingClaim(
 export async function settleExpiredLdcCampaigns(
   db: D1Database,
   now: number,
-): Promise<{ closed: number; timedOut: number }> {
+): Promise<{ released: number; closed: number; timedOut: number }> {
+  const { released } = await releaseExpiredLdcHolds(db, now);
   const [closedRes, timedOutRes] = await db.batch([
     db.prepare(`
       UPDATE campaigns
@@ -389,5 +603,5 @@ export async function settleExpiredLdcCampaigns(
         AND COALESCE(payout_started_at, claimed_at) <= ?1
     `).bind(now - STALE_PENDING_MS),
   ]);
-  return { closed: closedRes.meta.changes, timedOut: timedOutRes.meta.changes };
+  return { released, closed: closedRes.meta.changes, timedOut: timedOutRes.meta.changes };
 }

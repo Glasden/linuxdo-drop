@@ -162,7 +162,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.batch([
-    "claims", "attempts", "prizes", "cdks", "ldc_slots", "campaigns", "users",
+    "claims", "attempts", "prizes", "cdks", "ldc_slots", "ldc_hold_releases", "campaigns", "users",
   ].map((table) => env.DB.prepare("DELETE FROM " + table)));
 });
 
@@ -565,13 +565,18 @@ describe("管理接口", () => {
         expect(error.message).toBe("style：请选择 pool 或 gacha。");
       }
     }
-    expect(await (await admin(owner, gachaPath)).json()).toEqual({ campaign: gacha, ldc_configured: true });
+    expect(await (await admin(owner, gachaPath)).json()).toEqual({
+      campaign: gacha,
+      ldc_configured: true,
+      default_ldc_hold_minutes: 10,
+    });
 
     const changed = await admin(owner, gachaPath, "PATCH", { style: "pool" });
     expect(changed.status).toBe(200);
     expect(await changed.json()).toEqual({
       campaign: { ...gacha, style: "pool", updated_at: expect.any(Number) },
       ldc_configured: true,
+      default_ldc_hold_minutes: 10,
     });
     const detail = await send("/api/campaigns/" + gachaStyle.slug);
     expect(await detail.json()).toMatchObject({ campaign: { ...gachaStyle, style: "pool" } });
@@ -930,7 +935,9 @@ async function createLdc(
 
 describe("0003 迁移数据保留与外键完整性", () => {
   it("从 0001+0002 迁移到 0003 保留既有表数据、通过 foreign_key_check 且自增与新写入正常", async () => {
-    const preMigrations = env.TEST_MIGRATIONS.filter((m) => m.name !== "0003_ldc_redpackets.sql");
+    const preMigrations = env.TEST_MIGRATIONS.filter(
+      (m) => m.name === "0001_initial.sql" || m.name === "0002_campaign_style.sql",
+    );
     expect(preMigrations).toHaveLength(2);
 
     try {
@@ -940,6 +947,7 @@ describe("0003 迁移数据保留与外键完整性", () => {
         "DROP TABLE IF EXISTS prizes",
         "DROP TABLE IF EXISTS cdks",
         "DROP TABLE IF EXISTS ldc_slots",
+        "DROP TABLE IF EXISTS ldc_hold_releases",
         "DROP TABLE IF EXISTS campaigns",
         "DROP TABLE IF EXISTS users",
         "DROP TABLE IF EXISTS d1_migrations",
@@ -1170,7 +1178,10 @@ describe("LDC 红包领取、发放状态机、并发与重试", () => {
         slug: "ldc-native", title: "原生拼手气", type: "direct", reward_type: "ldc", style: "pool",
         status: "active", min_trust_level: 0, starts_at: null, ends_at: null, closed_at: null,
         total: 2, remaining: 2, created_at: expect.any(Number),
-        ldc: { split_mode: "random", total_cents: 1000, unit_cents: null },
+        ldc: {
+          split_mode: "random", total_cents: 1000, unit_cents: null,
+          hold_minutes: 10, held_count: 0, next_release_at: null,
+        },
       }],
     });
     expect(pubList).not.toContain("remaining_cents");
@@ -1192,7 +1203,8 @@ describe("LDC 红包领取、发放状态机、并发与重试", () => {
       claimed_at: expect.any(Number),
       paid_at: expect.any(Number),
     });
-    expect(won.prize.content).toBe(formatLdcCents(won.prize.amount_cents) + " LDC");
+    expect(won.prize.amount_cents).not.toBeNull();
+    expect(won.prize.content).toBe(formatLdcCents(won.prize.amount_cents!) + " LDC");
 
     // Repeating claim returns already: true without calling Credit again
     const again = await claim(camp.slug, alice, {});
@@ -1207,7 +1219,12 @@ describe("LDC 红包领取、发放状态机、并发与重试", () => {
     expect(redir.prize.payout_status).toBe("failed");
     expect(redir.prize.payout_error_code).toBe("upstream_rejected");
     expect(redir.prize.trade_no).toBeNull();
-    expect(redir.prize.amount_cents + won.prize.amount_cents).toBe(1000);
+    // Unpaid failed claims mask public amount_cents/content; admin/DB retains exact slot amount summing to 1000
+    expect(redir.prize.amount_cents).toBeNull();
+    expect(redir.prize.content).toBeNull();
+    const redirDbCents = await env.DB.prepare("SELECT ldc_amount_cents FROM claims WHERE id = ?")
+      .bind(redir.prize.id).first<number>("ldc_amount_cents");
+    expect(redirDbCents! + won.prize.amount_cents!).toBe(1000);
 
     // /api/my/claims returns LDC claims properly
     const mine = await (await send("/api/my/claims", { cookie: alice })).json<{ claims: Array<PublicLdcClaim & { campaign_slug: string; campaign_title: string }> }>();
@@ -2052,5 +2069,878 @@ describe("统一运行时配置、站点品牌与便携特性", () => {
       404,
       "not_found",
     );
+  });
+});
+
+describe("LDC 未激活宽限期预留与自动释放", () => {
+  it("支持默认 10 分钟、环境变量覆盖与活动级 ldc_hold_minutes 覆盖（含已有领取后仍可编辑）", async () => {
+    const [owner, u1] = await Promise.all([loginAs(1), loginAs(2)]);
+    const prizeCamp = await create(owner, { slug: "hold-prize-reject" });
+    await expectError(
+      await admin(owner, "/" + prizeCamp.id, "PATCH", { ldc_hold_minutes: 5 }),
+      400, "invalid_input",
+    );
+
+    // Invalid per-campaign ldc_hold_minutes rejected
+    for (const bad of [0, -1, 1441, 1.5, "10"]) {
+      await expectError(await admin(owner, "", "POST", {
+        slug: "bad-hold", title: "坏宽限", type: "direct", reward_type: "ldc",
+        ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: bad,
+      }), 400, "invalid_input");
+    }
+
+    // Default 10 min & env override (invalid env falls back to 10)
+    const defaultCamp = await createLdc(owner, { slug: "hold-default", ldc_total_cents: 200, ldc_count: 2 });
+    const listDefault = await (await admin(owner)).json<{
+      default_ldc_hold_minutes: number;
+      campaigns: Array<{ id: number; ldc_hold_minutes: number | null; ldc_effective_hold_minutes: number | null; ldc_held_count: number }>;
+    }>();
+    expect(listDefault.default_ldc_hold_minutes).toBe(10);
+    expect(listDefault.campaigns.find((c) => c.id === defaultCamp.id)).toMatchObject({
+      ldc_hold_minutes: null, ldc_effective_hold_minutes: 10, ldc_held_count: 0,
+    });
+
+    const listEnv = await (await admin(owner, "", "GET", undefined, { LDC_HOLD_GRACE_MINUTES: "25" })).json<{
+      default_ldc_hold_minutes: number;
+      campaigns: Array<{ id: number; ldc_effective_hold_minutes: number | null }>;
+    }>();
+    expect(listEnv.default_ldc_hold_minutes).toBe(25);
+    expect(listEnv.campaigns.find((c) => c.id === defaultCamp.id)?.ldc_effective_hold_minutes).toBe(25);
+
+    const listBadEnv = await (await admin(owner, "", "GET", undefined, { LDC_HOLD_GRACE_MINUTES: "9999" })).json<{
+      default_ldc_hold_minutes: number;
+    }>();
+    expect(listBadEnv.default_ldc_hold_minutes).toBe(10);
+
+    // Per-campaign override takes precedence over global env
+    const customCamp = await createLdc(owner, {
+      slug: "hold-custom", ldc_total_cents: 200, ldc_count: 2, ldc_hold_minutes: 5,
+    }, { LDC_HOLD_GRACE_MINUTES: "30" });
+    const pubDetail = await (await send("/api/campaigns/" + customCamp.slug, {
+      overrides: { LDC_HOLD_GRACE_MINUTES: "30" },
+    })).json<{ campaign: { ldc: { hold_minutes: number; held_count: number; next_release_at: number | null } } }>();
+    expect(pubDetail.campaign.ldc).toMatchObject({ hold_minutes: 5, held_count: 0, next_release_at: null });
+
+    // Claims exist -> ldc_total_cents is locked, but ldc_hold_minutes remains editable (including reset to null)
+    vi.stubGlobal("fetch", vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { out_trade_no: string };
+      return Response.json({ code: 1, data: { trade_no: "T_" + body.out_trade_no, out_trade_no: body.out_trade_no } });
+    }));
+    expect((await claim(customCamp.slug, u1, {})).status).toBe(200);
+    await expectError(await admin(owner, "/" + customCamp.id, "PATCH", { ldc_total_cents: 400 }), 409, "ldc_config_locked");
+
+    const updatedHold = await admin(owner, "/" + customCamp.id, "PATCH", { ldc_hold_minutes: 15 });
+    expect(updatedHold.status).toBe(200);
+    expect(await updatedHold.json()).toMatchObject({
+      default_ldc_hold_minutes: 10,
+      campaign: { ldc_hold_minutes: 15, ldc_effective_hold_minutes: 15 },
+    });
+
+    const clearedHold = await admin(owner, "/" + customCamp.id, "PATCH", { ldc_hold_minutes: null });
+    expect(clearedHold.status).toBe(200);
+    expect(await clearedHold.json()).toMatchObject({
+      campaign: { ldc_hold_minutes: null, ldc_effective_hold_minutes: 10 },
+    });
+  });
+
+  it("未激活首次领取掩码金额并进入定时预留，重试不延长到期时间，激活后重试揭晓真实金额", async () => {
+    const [owner, u1] = await Promise.all([loginAs(1), loginAs(2)]);
+    let now = 1_750_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const camp = await createLdc(owner, {
+      slug: "hold-mask-reveal", ldc_split_mode: "random", ldc_total_cents: 500, ldc_count: 2, ldc_hold_minutes: 5,
+    });
+
+    let activated = false;
+    vi.stubGlobal("fetch", vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { out_trade_no: string };
+      if (!activated) {
+        return Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 });
+      }
+      return Response.json({ code: 1, data: { trade_no: "PAID_" + body.out_trade_no, out_trade_no: body.out_trade_no } });
+    }));
+
+    const first = await (await claim(camp.slug, u1, {})).json<{ prize: PublicLdcClaim; already: boolean }>();
+    const expectedExpiry = now + 5 * 60_000;
+    expect(first.already).toBe(false);
+    expect(first.prize).toMatchObject({
+      reward_type: "ldc",
+      payout_status: "failed",
+      payout_error_code: "recipient_not_found",
+      amount_cents: null,
+      content: null,
+      hold_expires_at: expectedExpiry,
+    });
+
+    // Public campaign detail, /api/my/claims, and repeat POST /claim all keep amount masked
+    const detail = await (await send("/api/campaigns/" + camp.slug, { cookie: u1 })).json<{
+      campaign: { remaining: number; ldc: { hold_minutes: number; held_count: number; next_release_at: number | null } };
+      my_claim: PublicLdcClaim;
+    }>();
+    expect(detail.campaign.remaining).toBe(1);
+    expect(detail.campaign.ldc).toMatchObject({ hold_minutes: 5, held_count: 1, next_release_at: expectedExpiry });
+    expect(detail.my_claim).toMatchObject({ amount_cents: null, content: null, hold_expires_at: expectedExpiry });
+
+    const mine = await (await send("/api/my/claims", { cookie: u1 })).json<{ claims: PublicLdcClaim[] }>();
+    expect(mine.claims[0]).toMatchObject({ amount_cents: null, content: null, hold_expires_at: expectedExpiry });
+
+    // Admin still sees real unmasked amount_cents AND hold_expires_at
+    const adminClaims = await (await admin(owner, "/" + camp.id + "/claims")).json<{
+      claims: Array<{ id: number; amount_cents: number; hold_expires_at: number | null }>;
+    }>();
+    expect(adminClaims.claims[0].amount_cents).toBeGreaterThan(0);
+    expect(adminClaims.claims[0].hold_expires_at).toBe(expectedExpiry);
+    const actualCents = adminClaims.claims[0].amount_cents;
+
+    // Retry while still unactivated does NOT extend hold_expires_at
+    now += 60_000;
+    const retryStillFail = await (await send("/api/campaigns/" + camp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(retryStillFail.prize).toMatchObject({
+      payout_status: "failed",
+      payout_error_code: "recipient_not_found",
+      amount_cents: null,
+      content: null,
+      hold_expires_at: expectedExpiry,
+    });
+
+    // Activate Credit & retry -> paid, unmasked amount, hold_expires_at cleared
+    activated = true;
+    now += 15_000;
+    const retryPaid = await (await send("/api/campaigns/" + camp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim; already_paid: boolean }>();
+    expect(retryPaid.already_paid).toBe(false);
+    expect(retryPaid.prize).toMatchObject({
+      payout_status: "paid",
+      amount_cents: actualCents,
+      content: formatLdcCents(actualCents) + " LDC",
+      hold_expires_at: null,
+      trade_no: "PAID_" + first.prize.out_trade_no,
+    });
+
+    // Pending claims also mask amount_cents on concurrent read
+    const slot2 = await env.DB.prepare(
+      "SELECT id FROM ldc_slots WHERE campaign_id = ? AND NOT EXISTS (SELECT 1 FROM claims cl WHERE cl.ldc_slot_id = ldc_slots.id)",
+    ).bind(camp.id).first<{ id: number }>();
+    const u2 = await loginAs(3);
+    await env.DB.prepare(`
+      INSERT INTO claims (campaign_id, user_id, prize_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_attempts, payout_started_at)
+      VALUES (?, 3, NULL, ?, ?, ?, 'pending', 'hb_pending_mask_1', 1, ?)
+    `).bind(camp.id, slot2!.id, now, 500 - actualCents, now).run();
+    const pendingDetail = await (await send("/api/campaigns/" + camp.slug, { cookie: u2 })).json<{ my_claim: PublicLdcClaim }>();
+    expect(pendingDetail.my_claim).toMatchObject({
+      payout_status: "pending", amount_cents: null, content: null, hold_expires_at: null,
+    });
+
+    clock.mockRestore();
+  });
+
+  it("预留到期后 GET 即刻体现余量、写路径懒释放归还名额、过期重试返回 409 hold_expired", async () => {
+    const [owner, u1, u2, u3] = await Promise.all([1, 2, 3, 4].map((id) => loginAs(id)));
+    let now = 1_750_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    const camp = await createLdc(owner, {
+      slug: "hold-expire-lazy", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 3,
+    });
+
+    const upstream = vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { user_id: number; out_trade_no: string };
+      if (body.user_id === 2) {
+        return Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 });
+      }
+      return Response.json({ code: 1, data: { trade_no: "T_" + body.out_trade_no, out_trade_no: body.out_trade_no } });
+    });
+    vi.stubGlobal("fetch", upstream);
+
+    // u1 holds the sole slot; u2 gets sold_out while hold is active
+    expect((await claim(camp.slug, u1, {})).status).toBe(200);
+    await expectError(await claim(camp.slug, u2, {}), 410, "sold_out");
+
+    // Advance past 3 min expiry (WITHOUT running cron!)
+    now += 3 * 60_000 + 1;
+
+    // Read-side endpoints immediately reflect remaining: 1, held_count: 0, my_claim: null
+    const pubList = await (await send("/api/campaigns")).json<{
+      campaigns: Array<{ slug: string; remaining: number; ldc: { held_count: number; next_release_at: number | null } }>;
+    }>();
+    expect(pubList.campaigns[0]).toMatchObject({
+      slug: camp.slug, remaining: 1, ldc: { held_count: 0, next_release_at: null },
+    });
+    const u1Detail = await (await send("/api/campaigns/" + camp.slug, { cookie: u1 })).json<{
+      campaign: { remaining: number }; my_claim: PublicLdcClaim | null;
+    }>();
+    expect(u1Detail.campaign.remaining).toBe(1);
+    expect(u1Detail.my_claim).toBeNull();
+    const u1Mine = await (await send("/api/my/claims", { cookie: u1 })).json<{ claims: unknown[] }>();
+    expect(u1Mine.claims).toEqual([]);
+
+    // Retry by u1 after expiry returns 409 hold_expired without hitting Credit API
+    const callsBeforeRetry = upstream.mock.calls.length;
+    await expectError(
+      await send("/api/campaigns/" + camp.slug + "/retry-payout", { method: "POST", cookie: u1 }),
+      409, "hold_expired",
+    );
+    expect(upstream.mock.calls.length).toBe(callsBeforeRetry);
+    // Repeated stale-tab retry STILL returns 409 hold_expired; u3 (never claimed) still gets 404
+    await expectError(
+      await send("/api/campaigns/" + camp.slug + "/retry-payout", { method: "POST", cookie: u1 }),
+      409, "hold_expired",
+    );
+    await expectError(
+      await send("/api/campaigns/" + camp.slug + "/retry-payout", { method: "POST", cookie: u3 }),
+      404, "not_found",
+    );
+
+    // u2 claims the released slot cleanly!
+    const u2Claim = await (await claim(camp.slug, u2, {})).json<{ prize: PublicLdcClaim }>();
+    expect(u2Claim.prize).toMatchObject({ payout_status: "paid", amount_cents: 100 });
+
+    // Edge case: retry starts before deadline, upstream finishes after deadline with recipient_not_found -> 409 hold_expired
+    const camp2 = await createLdc(owner, {
+      slug: "hold-expire-inflight", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 1,
+    });
+    expect((await claim(camp2.slug, u1, {})).status).toBe(200);
+    now += 59_000; // 1s left before deadline
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      now += 3_000; // Credit responds 2s past deadline
+      return Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 });
+    }));
+    await expectError(
+      await send("/api/campaigns/" + camp2.slug + "/retry-payout", { method: "POST", cookie: u1 }),
+      409, "hold_expired",
+    );
+    expect(await countClaims(camp2.id)).toBe(0);
+
+    clock.mockRestore();
+  });
+
+  it("支持主动释放 POST /release（归还红包与 CDK）、每活动仅限 1 次预留防占位，激活后重领立即到账", async () => {
+    const [owner, u1, u2] = await Promise.all([1, 2, 3].map((id) => loginAs(id)));
+    const camp = await createLdc(owner, {
+      slug: "hold-cdk-camping", type: "cdk", ldc_split_mode: "fixed", ldc_total_cents: 200, ldc_count: 2,
+    });
+    const { codes: [code1, code2] } = await (await admin(owner, "/" + camp.id + "/cdks", "POST", { count: 2 }))
+      .json<{ codes: string[] }>();
+
+    let u1Activated = false;
+    vi.stubGlobal("fetch", vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { user_id: number; out_trade_no: string };
+      if (body.user_id === 2 && !u1Activated) {
+        return Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 });
+      }
+      return Response.json({ code: 1, data: { trade_no: "T_" + body.out_trade_no, out_trade_no: body.out_trade_no } });
+    }));
+
+    // 1st claim by u1 -> enters grace hold consuming code1
+    const first = await (await claim(camp.slug, u1, { code: code1 })).json<{ prize: PublicLdcClaim }>();
+    expect(first.prize).toMatchObject({ payout_status: "failed", payout_error_code: "recipient_not_found", amount_cents: null });
+    expect(first.prize.hold_expires_at).not.toBeNull();
+
+    // Cross-origin POST /release is blocked
+    await expectError(await send("/api/campaigns/" + camp.slug + "/release", {
+      method: "POST", cookie: u1, headers: { Origin: "https://evil.example" },
+    }), 403, "bad_origin");
+
+    // Voluntary release frees both slot and code1
+    const rel = await send("/api/campaigns/" + camp.slug + "/release", { method: "POST", cookie: u1 });
+    expect(rel.status).toBe(200);
+    expect(await rel.json()).toEqual({ ok: true, released: true });
+    expect(await countClaims(camp.id)).toBe(0);
+
+    // Second release -> 409 no_active_hold
+    await expectError(
+      await send("/api/campaigns/" + camp.slug + "/release", { method: "POST", cookie: u1 }),
+      409, "no_active_hold",
+    );
+
+    // u2 can now redeem the released code1!
+    const u2Won = await (await claim(camp.slug, u2, { code: code1 })).json<{ prize: PublicLdcClaim }>();
+    expect(u2Won.prize).toMatchObject({ payout_status: "paid", amount_cents: 100 });
+
+    // Anti-camping: u1 tries again with code2 WITHOUT activating -> 0s rollback, 409 recipient_not_found, code2 NOT consumed!
+    await expectError(await claim(camp.slug, u1, { code: code2 }), 409, "recipient_not_found");
+    expect(await countClaims(camp.id)).toBe(1); // only u2
+    const relRow = await env.DB.prepare(
+      "SELECT release_count FROM ldc_hold_releases WHERE campaign_id = ? AND user_id = 2",
+    ).bind(camp.id).first<{ release_count: number }>();
+    expect(relRow?.release_count).toBe(2);
+    const attemptCount = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM attempts WHERE campaign_id = ? AND user_id = 2",
+    ).bind(camp.id).first<number>("n");
+    expect(attemptCount).toBe(1);
+
+    // u1 activates Credit and retries with code2 -> succeeds immediately!
+    u1Activated = true;
+    const u1Won = await (await claim(camp.slug, u1, { code: code2 })).json<{ prize: PublicLdcClaim }>();
+    expect(u1Won.prize).toMatchObject({ payout_status: "paid", amount_cents: 100, hold_expires_at: null });
+  });
+
+  it("历史无 hold_expires_at 记录与其他错误绝不自动释放，已关闭活动到期/释放重算 reclaimed_cents，释放后可删除活动", async () => {
+    const [owner, u1, u2, u3, u4] = await Promise.all([1, 2, 3, 4, 5].map((id) => loginAs(id)));
+    let now = 1_750_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    // 1) Legacy recipient_not_found (hold_expires_at IS NULL) + insufficient_balance + uncertain + pending are NEVER auto-released
+    const guardCamp = await createLdc(owner, {
+      slug: "hold-scope-guard", ldc_split_mode: "fixed", ldc_total_cents: 400, ldc_count: 4,
+    });
+    const slots = (await env.DB.prepare("SELECT id FROM ldc_slots WHERE campaign_id = ? ORDER BY seq")
+      .bind(guardCamp.id).all<{ id: number }>()).results;
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO claims (campaign_id, user_id, prize_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_error, payout_error_code, payout_attempts, payout_started_at, hold_expires_at, hold_exempt)
+        VALUES (?1, 2, NULL, ?2, ?3, 100, 'failed', 'hb_legacy_rnf', 'HTTP 400: 收款人不存在', 'recipient_not_found', 1, ?3, NULL, 1)
+      `).bind(guardCamp.id, slots[0].id, now),
+      env.DB.prepare(`
+        INSERT INTO claims (campaign_id, user_id, prize_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_error, payout_error_code, payout_attempts, payout_started_at, hold_expires_at)
+        VALUES (?1, 3, NULL, ?2, ?3, 100, 'failed', 'hb_insuff', '余额不足', 'insufficient_balance', 1, ?3, NULL)
+      `).bind(guardCamp.id, slots[1].id, now),
+      env.DB.prepare(`
+        INSERT INTO claims (campaign_id, user_id, prize_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_error, payout_error_code, payout_attempts, payout_started_at, hold_expires_at)
+        VALUES (?1, 4, NULL, ?2, ?3, 100, 'uncertain', 'hb_uncert', 'HTTP 502', 'upstream_5xx', 1, ?3, NULL)
+      `).bind(guardCamp.id, slots[2].id, now),
+      env.DB.prepare(`
+        INSERT INTO claims (campaign_id, user_id, prize_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_attempts, payout_started_at, hold_expires_at)
+        VALUES (?1, 5, NULL, ?2, ?3, 100, 'pending', 'hb_pend', 1, ?4, NULL)
+      `).bind(guardCamp.id, slots[3].id, now, now + 10 * 3600_000),
+    ]);
+    void [u2, u3, u4];
+
+    // Advance 10 hours and run cron -> all 4 non-expiring rows remain intact!
+    now += 10 * 3600_000;
+    await runScheduled();
+    expect(await countClaims(guardCamp.id)).toBe(4);
+
+    // Legacy recipient_not_found cannot self-release and keeps hold_expires_at = NULL on retry
+    await expectError(
+      await send("/api/campaigns/" + guardCamp.slug + "/release", { method: "POST", cookie: u1 }),
+      409, "no_active_hold",
+    );
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(
+      { error_msg: "收款人不存在", data: null }, { status: 400 },
+    )));
+    const legacyRetry = await (await send("/api/campaigns/" + guardCamp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(legacyRetry.prize).toMatchObject({
+      payout_status: "failed", payout_error_code: "recipient_not_found", hold_expires_at: null,
+    });
+
+    // 2) Closed campaign reclaimed_cents updates accurately when active hold expires via cron or voluntarily releases
+    const closedCamp = await createLdc(owner, {
+      slug: "hold-closed-reclaim", ldc_split_mode: "fixed", ldc_total_cents: 300, ldc_count: 3, ldc_hold_minutes: 5,
+    });
+    expect((await claim(closedCamp.slug, u1, {})).status).toBe(200);
+    expect((await claim(closedCamp.slug, u2, {})).status).toBe(200);
+
+    // Close while u1 & u2 still have active holds -> only 1 unclaimed slot (100 cents) reclaimed initially
+    const closedInit = await (await admin(owner, "/" + closedCamp.id + "/close", "POST")).json<{
+      reclaimed_cents: number;
+    }>();
+    expect(closedInit.reclaimed_cents).toBe(100);
+
+    // u1 voluntarily releases after close -> reclaimed_cents jumps to 200
+    expect((await send("/api/campaigns/" + closedCamp.slug + "/release", { method: "POST", cookie: u1 })).status).toBe(200);
+    const afterVoluntary = await (await admin(owner, "/" + closedCamp.id)).json<{
+      campaign: { stats: { ldc: { reclaimed_cents: number } } };
+    }>();
+    expect(afterVoluntary.campaign.stats.ldc.reclaimed_cents).toBe(200);
+
+    // u2's hold expires -> cron deletes claim and updates reclaimed_cents to 300
+    now += 6 * 60_000;
+    await runScheduled();
+    const afterCron = await (await admin(owner, "/" + closedCamp.id)).json<{
+      campaign: { stats: { claims: number; ldc: { reclaimed_cents: number; failed_count: number } } };
+    }>();
+    expect(afterCron.campaign.stats.claims).toBe(0);
+    expect(afterCron.campaign.stats.ldc).toMatchObject({ reclaimed_cents: 300, failed_count: 0 });
+
+    // 3) Campaign with historical ldc_hold_releases rows and 0 remaining claims can be deleted cleanly (FK-safe)
+    const delRes = await admin(owner, "/" + closedCamp.id, "DELETE");
+    expect(delRes.status).toBe(204);
+    const remainingReleases = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM ldc_hold_releases WHERE campaign_id = ?",
+    ).bind(closedCamp.id).first<number>("n");
+    expect(remainingReleases).toBe(0);
+
+    // 4) Immediate PATCH (LDC amount/count) & DELETE after hold expiry WITHOUT running cron
+    const lazyAdminCamp = await createLdc(owner, {
+      slug: "hold-lazy-admin", ldc_split_mode: "fixed", ldc_total_cents: 200, ldc_count: 2, ldc_hold_minutes: 2,
+    });
+    expect((await claim(lazyAdminCamp.slug, u1, {})).status).toBe(200);
+    // While hold is active, LDC config edit & delete remain blocked
+    await expectError(
+      await admin(owner, "/" + lazyAdminCamp.id, "PATCH", { ldc_total_cents: 400, ldc_count: 4 }),
+      409, "ldc_config_locked",
+    );
+    await expectError(await admin(owner, "/" + lazyAdminCamp.id, "DELETE"), 409, "ldc_has_claims");
+
+    // Advance past 2 min hold WITHOUT running cron -> PATCH lazily releases & regenerates slots
+    now += 2 * 60_000 + 1;
+    const patchedAfterExpiry = await admin(owner, "/" + lazyAdminCamp.id, "PATCH", {
+      ldc_split_mode: "fixed", ldc_total_cents: 600, ldc_count: 3,
+    });
+    expect(patchedAfterExpiry.status).toBe(200);
+    expect(await countClaims(lazyAdminCamp.id)).toBe(0);
+    expect((await env.DB.prepare("SELECT amount_cents FROM ldc_slots WHERE campaign_id = ?").bind(lazyAdminCamp.id).all()).results)
+      .toHaveLength(3);
+
+    // Another expired hold without running cron -> DELETE lazily releases & deletes cleanly
+    expect((await claim(lazyAdminCamp.slug, u2, {})).status).toBe(200);
+    now += 2 * 60_000 + 1;
+    expect((await admin(owner, "/" + lazyAdminCamp.id, "DELETE")).status).toBe(204);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM ldc_hold_releases WHERE campaign_id = ?")
+      .bind(lazyAdminCamp.id).first<number>("n")).toBe(0);
+
+    clock.mockRestore();
+  });
+
+  it("审计回归：防永久占坑(#1)、Cron自愈reclaimed_cents(#3)、后台读一致(#4)、并发释放不伪造pending(#8)、并发清理无误409(#9)、SVG待激活(#10)、整数CHECK(#12)", async () => {
+    const [owner, u1, u2] = await Promise.all([1, 2, 3].map((id) => loginAs(id)));
+    let now = 1_760_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    // #12: SQLite CHECK rejects fractional ldc_hold_minutes even on direct SQL
+    await expect(env.DB.prepare(`
+      INSERT INTO campaigns (
+        slug, title, type, reward_type, ldc_split_mode, ldc_total_cents, ldc_count,
+        ldc_hold_minutes, created_at, updated_at
+      ) VALUES ('frac-hold', '小数宽限', 'direct', 'ldc', 'fixed', 100, 1, 1.5, ?1, ?1)
+    `).bind(now).run()).rejects.toThrow();
+
+    // #1a: RNF -> insufficient_balance -> RNF preserves original hold_expires_at (cannot turn into permanent NULL hold)
+    const camp1 = await createLdc(owner, {
+      slug: "audit-1-transition", ldc_split_mode: "fixed", ldc_total_cents: 200, ldc_count: 2, ldc_hold_minutes: 5,
+    });
+    let mode: "rnf" | "insuff" | "paid" = "rnf";
+    vi.stubGlobal("fetch", vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { out_trade_no: string };
+      if (mode === "rnf") return Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 });
+      if (mode === "insuff") return Response.json({ code: -1, msg: "商户余额不足" }, { status: 200 });
+      return Response.json({ code: 1, data: { trade_no: "T_" + body.out_trade_no, out_trade_no: body.out_trade_no } });
+    }));
+
+    const origExpiry = now + 5 * 60_000;
+    const rnf1 = await (await claim(camp1.slug, u1, {})).json<{ prize: PublicLdcClaim }>();
+    expect(rnf1.prize.hold_expires_at).toBe(origExpiry);
+
+    // Retry hits insufficient_balance -> DB keeps hold_expires_at intact, public masks amount & hides hold_expires_at
+    mode = "insuff";
+    now += 15_000;
+    const insuff1 = await (await send("/api/campaigns/" + camp1.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(insuff1.prize).toMatchObject({
+      payout_status: "failed",
+      payout_error_code: "insufficient_balance",
+      amount_cents: null,
+      content: null,
+      hold_expires_at: null,
+    });
+    // R2-10: Admin claims API also hides hold_expires_at on non-RNF failed rows while keeping real amount_cents
+    const adminInsuffClaims = await (await admin(owner, "/" + camp1.id + "/claims")).json<{
+      claims: Array<{ id: number; amount_cents: number; hold_expires_at: number | null }>;
+    }>();
+    expect(adminInsuffClaims.claims.find((x) => x.id === rnf1.prize.id)).toMatchObject({
+      amount_cents: 100,
+      hold_expires_at: null,
+    });
+    const rawHold = await env.DB.prepare("SELECT hold_expires_at FROM claims WHERE id = ?")
+      .bind(rnf1.prize.id).first<number | null>("hold_expires_at");
+    expect(rawHold).toBe(origExpiry);
+
+    // Retry again hits RNF -> original origExpiry restored (NOT NULL and NOT extended!)
+    mode = "rnf";
+    now += 15_000;
+    const rnf2 = await (await send("/api/campaigns/" + camp1.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(rnf2.prize).toMatchObject({
+      payout_status: "failed", payout_error_code: "recipient_not_found", amount_cents: null, hold_expires_at: origExpiry,
+    });
+
+    // #1b: Initial insufficient_balance (hold_expires_at NULL) -> retry RNF gets fresh finite deadline (NOT permanent NULL)
+    mode = "insuff";
+    const u2First = await (await claim(camp1.slug, u2, {})).json<{ prize: PublicLdcClaim }>();
+    expect(u2First.prize).toMatchObject({ payout_error_code: "insufficient_balance", hold_expires_at: null });
+    mode = "rnf";
+    now += 15_000;
+    const u2RetryRnf = await (await send("/api/campaigns/" + camp1.slug + "/retry-payout", {
+      method: "POST", cookie: u2,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(u2RetryRnf.prize).toMatchObject({
+      payout_status: "failed",
+      payout_error_code: "recipient_not_found",
+      amount_cents: null,
+      hold_expires_at: now + 5 * 60_000,
+    });
+
+    // #10: Forum SVG card shows "待激活" instead of "已领完" when remaining === 0 && held_count > 0
+    const heldCardSvg = await (await send("/card/" + camp1.slug + ".svg")).text();
+    expect(heldCardSvg).toContain("待激活");
+    expect(heldCardSvg).not.toContain("已领完");
+    expect(heldCardSvg).toContain("2 份待激活");
+
+    // #4: Admin read endpoints (campaigns list/detail, claims, cdks) + deleteCdk immediately exclude expired holds before cron
+    const cdkHoldCamp = await createLdc(owner, {
+      slug: "audit-4-admin-reads", type: "cdk", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 2,
+    });
+    const { codes: [cdkCode] } = await (await admin(owner, "/" + cdkHoldCamp.id + "/cdks", "POST", { count: 1 }))
+      .json<{ codes: string[] }>();
+    mode = "rnf";
+    expect((await claim(cdkHoldCamp.slug, u1, { code: cdkCode })).status).toBe(200);
+
+    // Advance past 2 min hold WITHOUT running cron
+    now += 2 * 60_000 + 1;
+    const adminDetailAfterExp = await (await admin(owner, "/" + cdkHoldCamp.id)).json<{
+      campaign: { ldc_held_count: number; stats: { claims: number; cdks_used: number; ldc: { failed_count: number; unclaimed_cents: number } } };
+    }>();
+    expect(adminDetailAfterExp.campaign.ldc_held_count).toBe(0);
+    expect(adminDetailAfterExp.campaign.stats).toMatchObject({
+      claims: 0, cdks_used: 0, ldc: { failed_count: 0, unclaimed_cents: 100 },
+    });
+    const adminClaimsAfterExp = await (await admin(owner, "/" + cdkHoldCamp.id + "/claims")).json<{ claims: unknown[] }>();
+    expect(adminClaimsAfterExp.claims).toEqual([]);
+    const adminCdksAfterExp = await (await admin(owner, "/" + cdkHoldCamp.id + "/cdks")).json<{
+      cdks: Array<{ id: number; used: boolean }>;
+    }>();
+    expect(adminCdksAfterExp.cdks).toMatchObject([{ used: false }]);
+    // Admin can immediately void the freed CDK without waiting for cron
+    expect((await admin(owner, "/" + cdkHoldCamp.id + "/cdks/" + adminCdksAfterExp.cdks[0].id, "DELETE")).status).toBe(204);
+
+    // #3 / R2-11: Idle cron does NOT rewrite archived closed campaigns; releasing cron updates reclaimed_cents atomically in 1 batch
+    const closedIdleCamp = await createLdc(owner, {
+      slug: "audit-3-idle-cron", ldc_split_mode: "fixed", ldc_total_cents: 200, ldc_count: 2,
+    });
+    expect((await admin(owner, "/" + closedIdleCamp.id + "/close", "POST")).status).toBe(200);
+    const revBeforeIdle = await env.DB.prepare("SELECT revision FROM campaigns WHERE id = ?")
+      .bind(closedIdleCamp.id).first<number>("revision");
+    await runScheduled();
+    const revAfterIdle = await env.DB.prepare("SELECT revision FROM campaigns WHERE id = ?")
+      .bind(closedIdleCamp.id).first<number>("revision");
+    expect(revAfterIdle).toBe(revBeforeIdle);
+
+    // #8: Concurrent /release between applyPayoutResult and findClaimById returns 409 hold_expired (never fabricated 200 pending)
+    const camp8 = await createLdc(owner, {
+      slug: "audit-8-concurrent-release", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 5,
+    });
+    mode = "rnf";
+    let deletedBeforeReload = false;
+    const racingClaimDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (!deletedBeforeReload && sql.includes("WHERE cl.id = ?")) {
+              return {
+                bind(...values: unknown[]) {
+                  const bound = stmt.bind(...values);
+                  return {
+                    async first() {
+                      deletedBeforeReload = true;
+                      await target.prepare("DELETE FROM claims WHERE id = ?").bind(values[0]).run();
+                      return bound.first();
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await expectError(await claim(camp8.slug, u1, {}, undefined, { DB: racingClaimDb }), 409, "hold_expired");
+
+    // #9: Concurrent cron cleanup right before admin PATCH/DELETE slow path never causes false 409
+    const camp9 = await createLdc(owner, {
+      slug: "audit-9-concurrent-cron", ldc_split_mode: "fixed", ldc_total_cents: 200, ldc_count: 2, ldc_hold_minutes: 1,
+    });
+    mode = "rnf";
+    expect((await claim(camp9.slug, u1, {})).status).toBe(200);
+    now += 61_000;
+    // Simulate cron deleting the expired hold right before releaseExpiredLdcHolds runs (so released === 0!)
+    let cronDeletedForPatch = false;
+    const racingPatchCleanupDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!cronDeletedForPatch) {
+              cronDeletedForPatch = true;
+              await target.prepare("DELETE FROM claims WHERE campaign_id = ?").bind(camp9.id).run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const patchedDespiteZeroReleased = await admin(
+      owner, "/" + camp9.id, "PATCH",
+      { ldc_split_mode: "fixed", ldc_total_cents: 400, ldc_count: 4 },
+      { DB: racingPatchCleanupDb },
+    );
+    expect(patchedDespiteZeroReleased.status).toBe(200);
+
+    // Same for DELETE: initial runDelete sees claim (changes=0), then cron deletes claim right before releaseExpiredLdcHolds -> released=0 -> retry runDelete succeeds (204)
+    expect((await claim(camp9.slug, u2, {})).status).toBe(200);
+    now += 61_000;
+    let delBatchCount = 0;
+    const racingDeleteCleanupDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            delBatchCount++;
+            if (delBatchCount === 2) {
+              // Batch 1 (runDelete) just saw 1 claim and returned changes=0;
+              // simulate concurrent cron deleting that claim right before Batch 2 (releaseExpiredLdcHolds).
+              await target.prepare("DELETE FROM claims WHERE campaign_id = ?").bind(camp9.id).run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const deletedDespiteZeroReleased = await admin(owner, "/" + camp9.id, "DELETE", undefined, { DB: racingDeleteCleanupDb });
+    expect(deletedDespiteZeroReleased.status).toBe(204);
+
+    clock.mockRestore();
+  });
+
+  it("二轮审计回归：尝试栅栏(R2-1)、历史hold_exempt(R2-2)、删CDK并发(R2-3)、uncertain保留到期(R2-4)、重试回滚计次(R2-5)、关活动读reclaimed(R2-6)", async () => {
+    const [owner, u1, u2] = await Promise.all([1, 2, 3].map((id) => loginAs(id)));
+    let now = 1_770_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    // R2-1: Stale Attempt #2 delayed past 60s -> cron marks uncertain -> admin force-retry Attempt #3 pays ->
+    // delayed Attempt #2 returning RNF past deadline CANNOT delete or overwrite Attempt #3's paid claim!
+    const fenceCamp = await createLdc(owner, {
+      slug: "r2-1-attempt-fence", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 2,
+    });
+    let resolveStaleRetry!: (res: Response) => void;
+    let markStaleFetchEntered!: () => void;
+    const staleFetchEntered = new Promise<void>((resolve) => { markStaleFetchEntered = resolve; });
+    let fetchCall = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_u: string | URL | Request, init?: RequestInit) => {
+      fetchCall++;
+      const body = JSON.parse(String(init?.body)) as { out_trade_no: string };
+      if (fetchCall === 1) {
+        return Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 });
+      }
+      if (fetchCall === 2) {
+        markStaleFetchEntered();
+        return new Promise<Response>((resolve) => { resolveStaleRetry = resolve; });
+      }
+      return Response.json({ code: 1, data: { trade_no: "PAID3_" + body.out_trade_no, out_trade_no: body.out_trade_no } });
+    }));
+
+    const heldClaim = await (await claim(fenceCamp.slug, u1, {})).json<{ prize: PublicLdcClaim }>();
+    expect(heldClaim.prize.hold_expires_at).toBe(now + 2 * 60_000);
+
+    // Start Attempt #2 (hangs in flight) and wait deterministically until it reaches fetch()
+    now += 15_000;
+    const staleRetryPromise = send("/api/campaigns/" + fenceCamp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    });
+    await staleFetchEntered;
+
+    // Advance 65s (> STALE_PENDING_MS) -> cron marks Attempt #2 uncertain
+    now += 65_000;
+    await runScheduled();
+    const afterTimeout = await env.DB.prepare("SELECT payout_status, payout_attempts, hold_expires_at FROM claims WHERE id = ?")
+      .bind(heldClaim.prize.id).first<{ payout_status: string; payout_attempts: number; hold_expires_at: number | null }>();
+    expect(afterTimeout).toEqual({
+      payout_status: "uncertain",
+      payout_attempts: 2,
+      hold_expires_at: heldClaim.prize.hold_expires_at, // R2-4: preserved across uncertain!
+    });
+
+    // Admin force-retries Attempt #3 -> succeeds paid!
+    const forceRes = await send("/api/admin/claims/" + heldClaim.prize.id + "/retry-payout", {
+      method: "POST", cookie: owner, body: { force: true },
+    });
+    expect(forceRes.status).toBe(200);
+    expect(await forceRes.json()).toMatchObject({ claim: { payout_status: "paid", payout_attempts: 3, hold_expires_at: null } });
+
+    // Advance past original hold deadline, then resolve stale Attempt #2 with RNF!
+    now += 120_000;
+    resolveStaleRetry(Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 }));
+    const staleRes = await staleRetryPromise;
+    expect(staleRes.status).toBe(200);
+    expect(await staleRes.json()).toMatchObject({
+      already_paid: true,
+      prize: { id: heldClaim.prize.id, payout_status: "paid", amount_cents: 100 },
+    });
+    // Claim MUST still exist as paid Attempt #3, and ldc_hold_releases must have 0 rows!
+    const dbAfterStale = await env.DB.prepare("SELECT payout_status, payout_attempts FROM claims WHERE id = ?")
+      .bind(heldClaim.prize.id).first();
+    expect(dbAfterStale).toEqual({ payout_status: "paid", payout_attempts: 3 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM ldc_hold_releases WHERE campaign_id = ?")
+      .bind(fenceCamp.id).first<number>("n")).toBe(0);
+
+    // R2-2: Explicit hold_exempt = 1 survives RNF -> insufficient_balance -> RNF without ever getting a deadline or auto-releasing
+    const legacyCamp = await createLdc(owner, {
+      slug: "r2-2-legacy-exempt", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 2,
+    });
+    const legacySlot = await env.DB.prepare("SELECT id FROM ldc_slots WHERE campaign_id = ?")
+      .bind(legacyCamp.id).first<{ id: number }>();
+    await env.DB.prepare(`
+      INSERT INTO claims (campaign_id, user_id, prize_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_error, payout_error_code, payout_attempts, payout_started_at, hold_expires_at, hold_exempt)
+      VALUES (?1, 2, NULL, ?2, ?3, 100, 'failed', 'hb_r2_legacy', 'HTTP 400: 收款人不存在', 'recipient_not_found', 1, ?3, NULL, 1)
+    `).bind(legacyCamp.id, legacySlot!.id, now).run();
+
+    let legacyMode: "insuff" | "rnf" = "insuff";
+    vi.stubGlobal("fetch", vi.fn(async () => legacyMode === "insuff"
+      ? Response.json({ code: -1, msg: "商户余额不足" }, { status: 200 })
+      : Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 })));
+
+    now += 15_000;
+    const legInsuff = await (await send("/api/campaigns/" + legacyCamp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(legInsuff.prize).toMatchObject({ payout_error_code: "insufficient_balance", hold_expires_at: null });
+
+    legacyMode = "rnf";
+    now += 15_000;
+    const legBackToRnf = await (await send("/api/campaigns/" + legacyCamp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(legBackToRnf.prize).toMatchObject({ payout_error_code: "recipient_not_found", hold_expires_at: null });
+    now += 3600_000;
+    await runScheduled();
+    expect(await countClaims(legacyCamp.id)).toBe(1);
+
+    // R2-4: uncertain preserves hold_expires_at; admin force-retry -> RNF after deadline immediately releases (cannot renew)
+    const uncCamp = await createLdc(owner, {
+      slug: "r2-4-uncertain-deadline", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 2,
+    });
+    let uncMode: "rnf" | "502" = "rnf";
+    vi.stubGlobal("fetch", vi.fn(async () => uncMode === "rnf"
+      ? Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 })
+      : new Response("Bad Gateway", { status: 502 })));
+    const uncClaim = await (await claim(uncCamp.slug, u1, {})).json<{ prize: PublicLdcClaim }>();
+    const uncDeadline = uncClaim.prize.hold_expires_at!;
+
+    uncMode = "502";
+    now += 15_000;
+    const wentUnc = await (await send("/api/campaigns/" + uncCamp.slug + "/retry-payout", {
+      method: "POST", cookie: u1,
+    })).json<{ prize: PublicLdcClaim }>();
+    expect(wentUnc.prize).toMatchObject({ payout_status: "uncertain", amount_cents: 100, hold_expires_at: null });
+    // Admin claims also hides hold_expires_at on uncertain (R2-10)
+    const adminUncClaims = await (await admin(owner, "/" + uncCamp.id + "/claims")).json<{
+      claims: Array<{ id: number; hold_expires_at: number | null }>;
+    }>();
+    expect(adminUncClaims.claims[0].hold_expires_at).toBeNull();
+    // Past deadline: cron does NOT delete uncertain row
+    now = uncDeadline + 10_000;
+    await runScheduled();
+    expect(await countClaims(uncCamp.id)).toBe(1);
+    // Admin force-retry returns RNF -> sees preserved deadline already passed -> releases immediately with 409 hold_expired!
+    uncMode = "rnf";
+    await expectError(
+      await send("/api/admin/claims/" + uncClaim.prize.id + "/retry-payout", {
+        method: "POST", cookie: owner, body: { force: true },
+      }),
+      409, "hold_expired",
+    );
+    expect(await countClaims(uncCamp.id)).toBe(0);
+
+    // R2-5: retryClaimPayout rollback on prior release records an attempt via recordFailure
+    const r25Camp = await createLdc(owner, {
+      slug: "r2-5-retry-record-failure", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 2,
+    });
+    // Seed prior release for u2, then u2's claim hits insufficient_balance first, then retry hits RNF -> 0s rollback + attempt recorded
+    await env.DB.prepare(
+      "INSERT INTO ldc_hold_releases (campaign_id, user_id, release_count, last_released_at) VALUES (?, 3, 1, ?)",
+    ).bind(r25Camp.id, now - 60_000).run();
+    let r25Mode: "insuff" | "rnf" = "insuff";
+    vi.stubGlobal("fetch", vi.fn(async () => r25Mode === "insuff"
+      ? Response.json({ code: -1, msg: "商户余额不足" }, { status: 200 })
+      : Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 })));
+    expect((await claim(r25Camp.slug, u2, {})).status).toBe(200);
+    r25Mode = "rnf";
+    now += 15_000;
+    await expectError(
+      await send("/api/campaigns/" + r25Camp.slug + "/retry-payout", { method: "POST", cookie: u2 }),
+      409, "hold_expired",
+    );
+    expect(await countClaims(r25Camp.id)).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM attempts WHERE campaign_id = ? AND user_id = 3")
+      .bind(r25Camp.id).first<number>("n")).toBe(1);
+
+    // R2-3: deleteCdk concurrently racing with /release actually deletes CDK instead of returning 204 with orphan row
+    const cdkRaceCamp = await createLdc(owner, {
+      slug: "r2-3-delete-cdk-race", type: "cdk", ldc_split_mode: "fixed", ldc_total_cents: 100, ldc_count: 1, ldc_hold_minutes: 5,
+    });
+    const { codes: [raceCode] } = await (await admin(owner, "/" + cdkRaceCamp.id + "/cdks", "POST", { count: 1 }))
+      .json<{ codes: string[] }>();
+    const cdkRow = await env.DB.prepare("SELECT id FROM cdks WHERE campaign_id = ?")
+      .bind(cdkRaceCamp.id).first<{ id: number }>();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error_msg: "收款人不存在", data: null }, { status: 400 })));
+    expect((await claim(cdkRaceCamp.slug, u1, { code: raceCode })).status).toBe(200);
+
+    let releasedBeforeLookup = false;
+    const racingDeleteCdkDb = new Proxy(env.DB, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (!releasedBeforeLookup && sql.includes("SELECT id FROM claims WHERE campaign_id = ? AND cdk_id = ?")) {
+              return {
+                bind(...values: unknown[]) {
+                  const bound = stmt.bind(...values);
+                  return {
+                    async first() {
+                      releasedBeforeLookup = true;
+                      // Claimant voluntarily releases hold right before deleteCdk's claim lookup
+                      await target.prepare("DELETE FROM claims WHERE campaign_id = ?").bind(cdkRaceCamp.id).run();
+                      return bound.first();
+                    },
+                  };
+                },
+              };
+            }
+            return stmt;
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const delCdkRes = await admin(owner, "/" + cdkRaceCamp.id + "/cdks/" + cdkRow!.id, "DELETE", undefined, {
+      DB: racingDeleteCdkDb,
+    });
+    expect(delCdkRes.status).toBe(204);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM cdks WHERE id = ?").bind(cdkRow!.id).first<number>("n")).toBe(0);
+
+    // R2-6: Closed-campaign admin detail immediately shows effective reclaimed_cents = unclaimed + cancelled BEFORE cron runs
+    const r26Camp = await createLdc(owner, {
+      slug: "r2-6-closed-read-reclaimed", ldc_split_mode: "fixed", ldc_total_cents: 200, ldc_count: 2, ldc_hold_minutes: 2,
+    });
+    expect((await claim(r26Camp.slug, u1, {})).status).toBe(200);
+    expect((await admin(owner, "/" + r26Camp.id + "/close", "POST")).status).toBe(200);
+    // Right after close (hold active): reclaimed_cents = 100, unclaimed_cents = 100
+    const beforeExpRead = await (await admin(owner, "/" + r26Camp.id)).json<{
+      campaign: { stats: { ldc: { unclaimed_cents: number; reclaimed_cents: number } } };
+    }>();
+    expect(beforeExpRead.campaign.stats.ldc).toMatchObject({ unclaimed_cents: 100, reclaimed_cents: 100 });
+    // Advance past hold expiry WITHOUT running cron -> read-side immediately shows unclaimed_cents = 200 AND reclaimed_cents = 200!
+    now += 2 * 60_000 + 1;
+    const afterExpRead = await (await admin(owner, "/" + r26Camp.id)).json<{
+      campaign: { stats: { ldc: { unclaimed_cents: number; reclaimed_cents: number } } };
+    }>();
+    expect(afterExpRead.campaign.stats.ldc).toMatchObject({ unclaimed_cents: 200, reclaimed_cents: 200 });
+
+    clock.mockRestore();
   });
 });

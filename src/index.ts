@@ -1,9 +1,10 @@
 import * as admin from "./admin";
 import { callback, currentUser, devLogin, isAdmin, login, logout, requireUser, userResponse } from "./auth";
 import {
-  campaignDetail, claimPrize, listCampaigns, myClaims, renderCampaignCard, renderCampaignCardPreview, retryClaimPayout,
+  campaignDetail, claimPrize, listCampaigns, myClaims, releaseClaimHold, renderCampaignCard,
+  renderCampaignCardPreview, retryClaimPayout,
 } from "./campaigns";
-import { getSiteConfig, isDevLoginEnabled, isHttpAllowed, serializeSiteConfig } from "./config";
+import { getLdcConfig, getSiteConfig, isDevLoginEnabled, isHttpAllowed, serializeSiteConfig } from "./config";
 import {
   HttpError, checkOrigin, errorResponse, isLocalHost, json, methodNotAllowed, notFound,
   positiveInteger, requestBody,
@@ -120,7 +121,9 @@ function adminRoute(request: Request, env: Env, path: string) {
     if (item) throw notFound();
     return dispatchAdmin({
       GET: async () => new Response(
-        await renderCampaignCardPreview(db, id(), getSiteConfig(env).cardBrand),
+        await renderCampaignCardPreview(
+          db, id(), getSiteConfig(env).cardBrand, getLdcConfig(env).holdGraceMinutes,
+        ),
         { headers: { ...CARD_HEADERS, "Cache-Control": "no-store" } },
       ),
     });
@@ -162,10 +165,10 @@ async function apiRoute(request: Request, env: Env, path: string, body: unknown)
     return dispatch(request.method, { GET: () => myClaims(request, env) });
   }
   if (path === "/api/campaigns") {
-    return dispatch(request.method, { GET: () => listCampaigns(env.DB) });
+    return dispatch(request.method, { GET: () => listCampaigns(env) });
   }
 
-  const match = /^\/api\/campaigns\/([^/]+)(?:\/(claim|retry-payout))?$/.exec(path);
+  const match = /^\/api\/campaigns\/([^/]+)(?:\/(claim|retry-payout|release))?$/.exec(path);
   if (!match) throw notFound();
   const slug = () => segment(match[1]);
   if (match[2] === "claim") {
@@ -173,6 +176,9 @@ async function apiRoute(request: Request, env: Env, path: string, body: unknown)
   }
   if (match[2] === "retry-payout") {
     return dispatch(request.method, { POST: () => retryClaimPayout(request, env, slug(), body) });
+  }
+  if (match[2] === "release") {
+    return dispatch(request.method, { POST: () => releaseClaimHold(request, env, slug(), body) });
   }
   return dispatch(request.method, { GET: () => campaignDetail(request, env, slug()) });
 }
@@ -184,13 +190,14 @@ function cardRoute(method: string, url: URL, env: Env, ctx: ExecutionContext): P
   const respond = async () => {
     const slug = segment(match[1]);
     const cardBrand = getSiteConfig(env).cardBrand;
+    const defaultHoldMinutes = getLdcConfig(env).holdGraceMinutes;
     const cacheKey = url.origin + url.pathname;
     const cache = defaultCache();
     if (cache) {
       const key = new Request(cacheKey);
       let response = await cache.match(key);
       if (!response) {
-        response = new Response(await renderCampaignCard(env.DB, slug, cardBrand), {
+        response = new Response(await renderCampaignCard(env.DB, slug, cardBrand, defaultHoldMinutes), {
           headers: { ...CARD_HEADERS, "Cache-Control": "public, max-age=20" },
         });
         ctx.waitUntil(cache.put(key, response.clone()));
@@ -202,7 +209,7 @@ function cardRoute(method: string, url: URL, env: Env, ctx: ExecutionContext): P
     const memKey = cacheKey + "\0" + cardBrand;
     let svg = getMemoryCard(memKey, now);
     if (svg === null) {
-      svg = await renderCampaignCard(env.DB, slug, cardBrand);
+      svg = await renderCampaignCard(env.DB, slug, cardBrand, defaultHoldMinutes);
       setMemoryCard(memKey, svg, now);
     }
     const headers = { ...CARD_HEADERS, "Cache-Control": "public, max-age=20" };

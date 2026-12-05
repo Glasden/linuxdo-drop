@@ -10,6 +10,7 @@ export interface Env {
   LDC_CLIENT_ID?: string;
   LDC_CLIENT_SECRET?: string;
   LDC_API_BASE?: string;
+  LDC_HOLD_GRACE_MINUTES?: string;
   SITE_NAME?: string;
   SITE_SUBTITLE?: string;
   SITE_FOOTER?: string;
@@ -57,6 +58,7 @@ export interface CampaignRow {
   ldc_split_mode: LdcSplitMode | null;
   ldc_total_cents: number | null;
   ldc_count: number | null;
+  ldc_hold_minutes: number | null;
   question: string | null;
   answers: string;
   min_trust_level: number;
@@ -76,6 +78,9 @@ export interface PublicLdcInfo {
   split_mode: LdcSplitMode;
   total_cents: number;
   unit_cents: number | null;
+  hold_minutes: number;
+  held_count: number;
+  next_release_at: number | null;
 }
 
 export interface PublicPrizeClaim {
@@ -88,13 +93,14 @@ export interface PublicPrizeClaim {
 export interface PublicLdcClaim {
   id: number;
   reward_type: "ldc";
-  content: string;
-  amount_cents: number;
+  content: string | null;
+  amount_cents: number | null;
   payout_status: PayoutStatus;
   out_trade_no: string;
   trade_no: string | null;
   payout_error: string | null;
   payout_error_code: string | null;
+  hold_expires_at: number | null;
   claimed_at: number;
   paid_at: number | null;
 }

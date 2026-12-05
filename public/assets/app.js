@@ -1,6 +1,7 @@
 import {
-  api, h, mount, toast, richText, fmtTime, fmtRelative, tlLabel, loginUrl, copyText,
-  LOGIN_ERRORS, busy, userMenu, SITE_NAME, SITE_SUBTITLE, SITE_FOOTER, applySiteConfig, fmtLdc, payoutChip,
+  api, h, mount, toast, richText, fmtTime, fmtRelative, fmtHoldRemaining, fmtApproxRelease,
+  tlLabel, loginUrl, copyText, LOGIN_ERRORS, busy, userMenu, SITE_NAME, SITE_SUBTITLE, SITE_FOOTER,
+  applySiteConfig, fmtLdc, fmtLdcOrMask, payoutChip, CREDIT_LOGIN_URL, isRecipientNotFoundHold, hasTimedHold,
 } from './common.js';
 import { loadPool } from './pool/index.js';
 import { PALETTE, pad2, seeded } from './pool/palette.js';
@@ -13,7 +14,15 @@ const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let me = null;
 let cleanups = [];
+let renderToken = 0;
 const onCleanup = (fn) => cleanups.push(fn);
+function beginRender() {
+  const token = ++renderToken;
+  cleanups.forEach((f) => { try { f(); } catch { /* */ } });
+  cleanups = [];
+  root.classList.remove('revealing');
+  return token;
+}
 
 /* ---------------- 胶囊池 ---------------- */
 // 调试用：?q=low / ?q=high / ?q=2d 强制渲染档位
@@ -86,9 +95,6 @@ document.addEventListener('click', (e) => {
 addEventListener('popstate', route);
 
 function route() {
-  cleanups.forEach((f) => { try { f(); } catch { /* */ } });
-  cleanups = [];
-  root.classList.remove('revealing');
   const p = location.pathname;
   let m;
   if (p === '/' || p === '/index.html') renderHome();
@@ -110,7 +116,9 @@ function page(...children) {
 const roll = (text) => h('span.roll', { 'data-t': text }, h('span', text));
 const typeName = (c) => (c.type === 'cdk' ? 'CDK' : c.type === 'direct' ? '直接领' : '谜题');
 const isLdcCampaign = (c) => c.reward_type === 'ldc' && c.ldc != null;
-const soldOut = (c) => c.status === 'active' && c.remaining <= 0;
+const heldCount = (c) => (isLdcCampaign(c) ? Math.max(0, Number(c.ldc.held_count) || 0) : 0);
+const allHeld = (c) => c.status === 'active' && c.remaining <= 0 && heldCount(c) > 0;
+const soldOut = (c) => c.status === 'active' && c.remaining <= 0 && heldCount(c) <= 0;
 
 function ldcBadgeText(c) {
   if (!isLdcCampaign(c)) return null;
@@ -140,6 +148,7 @@ function renderNav() {
 function statusChip(c) {
   if (c.status === 'upcoming') return h('span.chip', h('span.dot'), '即将开始');
   if (c.status === 'ended') return h('span.chip.dim', '已结束');
+  if (allHeld(c)) return h('span.chip.gold', h('span.dot'), heldCount(c) + ' 份待激活');
   if (c.remaining <= 0) return h('span.chip.dim', '已领完');
   return h('span.chip.live', h('span.dot'), '进行中');
 }
@@ -156,39 +165,183 @@ function copyBtn(text, cls = 'btn.sm', label = '复制') {
   return h('button.' + cls, { type: 'button', onclick: () => copyText(text, '已复制') }, label);
 }
 
+function reloginSubLink(redirect) {
+  return h('div.ldc-sub-link', '刚改过用户名？',
+    h('a', {
+      href: loginUrl(redirect),
+      onclick: (e) => { e.currentTarget.href = loginUrl(redirect); },
+    }, '重新登录刷新'));
+}
+
 function payoutErrorHint(prize, fallback) {
   return h('div.ldc-err', prize.payout_error || fallback,
     prize.payout_error_code === 'recipient_not_found' ? [
       ' ', h('a', {
-        href: 'https://credit.linux.do/login', target: '_blank', rel: 'noopener noreferrer',
+        href: CREDIT_LOGIN_URL, target: '_blank', rel: 'noopener noreferrer',
       }, '登录积分站'),
     ] : null);
 }
 
-async function retryLdcPayout(slug, btn, onUpdate) {
+function mountHoldBar(expiresAt, probeExpire, { sm = false } = {}) {
+  const timeEl = h('b.mono', '');
+  const labelEl = h('span');
+  const el = h('div.ldc-hold-bar', { class: sm ? 'sm' : undefined, role: 'timer' },
+    h('span.dot'),
+    labelEl);
+  let stopped = false;
+  let pauseCount = 0;
+  let intervalId = null;
+  let probeTimeoutId = null;
+  let probeDelay = 5000;
+
+  const isPaused = () => stopped || pauseCount > 0;
+  const clearTimers = () => {
+    if (intervalId !== null) { clearInterval(intervalId); intervalId = null; }
+    if (probeTimeoutId !== null) { clearTimeout(probeTimeoutId); probeTimeoutId = null; }
+  };
+  const showCounting = (left) => {
+    timeEl.textContent = fmtHoldRemaining(left);
+    if (timeEl.parentNode !== labelEl) labelEl.replaceChildren('剩余 ', timeEl, ' 自动退回奖池');
+  };
+  const showSyncing = () => {
+    timeEl.textContent = '00:00';
+    labelEl.replaceChildren(timeEl, ' · 即将自动释放，正在同步状态…');
+  };
+  const scheduleProbe = (delay) => {
+    clearTimers();
+    if (isPaused()) return;
+    probeTimeoutId = setTimeout(runProbe, delay);
+  };
+  const runProbe = async () => {
+    probeTimeoutId = null;
+    if (isPaused() || !el.isConnected) return;
+    if (document.hidden) {
+      scheduleProbe(probeDelay);
+      return;
+    }
+    try {
+      const changed = await probeExpire(isPaused);
+      if (changed || isPaused() || !el.isConnected) return;
+    } catch { /* 网络波动时退避重试 */ }
+    probeDelay = Math.min(30_000, Math.round(probeDelay * 1.5));
+    scheduleProbe(probeDelay);
+  };
+  const tick = () => {
+    if (isPaused()) return;
+    const left = expiresAt - Date.now();
+    if (left <= 0) {
+      clearTimers();
+      showSyncing();
+      void runProbe();
+      return;
+    }
+    showCounting(left);
+  };
+  const startCountdown = () => {
+    clearTimers();
+    if (isPaused()) return;
+    const left = expiresAt - Date.now();
+    if (left <= 0) {
+      showSyncing();
+      scheduleProbe(probeDelay);
+      return;
+    }
+    showCounting(left);
+    intervalId = setInterval(tick, 1000);
+  };
+  const stop = () => {
+    stopped = true;
+    clearTimers();
+  };
+  const pause = () => {
+    pauseCount++;
+    clearTimers();
+  };
+  const resume = () => {
+    if (stopped || pauseCount <= 0) return;
+    pauseCount--;
+    if (pauseCount > 0 || !el.isConnected) return;
+    startCountdown();
+  };
+
+  startCountdown();
+  onCleanup(stop);
+  return { el, stop, pause, resume };
+}
+
+async function retryLdcPayout(slug, btn, onUpdate, { onExpired, onStart, onResume, onEnd } = {}) {
+  onStart?.();
   const restore = busy(btn, '重试中…');
+  let replaced = false;
   try {
     const res = await api('/api/campaigns/' + encodeURIComponent(slug) + '/retry-payout', { method: 'POST', body: {} });
-    if (res.already_paid || res.prize?.payout_status === 'paid') {
-      toast(res.already_paid ? '该红包已到账' : '到账成功！');
+    const paid = res.already_paid || res.prize?.payout_status === 'paid';
+    if (paid) {
+      toast(res.already_paid ? '该红包已到账' : '领款成功，已到账');
     } else if (res.prize?.payout_status === 'failed') {
-      toast(res.prize.payout_error || '发放失败，请稍后重试', 'err');
+      toast(
+        hasTimedHold(res.prize)
+          ? '积分站尚未找到你的账户，名额仍在保留中'
+          : (res.prize.payout_error || '发放失败，请稍后重试'),
+        'err',
+      );
     } else if (res.prize?.payout_status === 'uncertain') {
       toast('发放结果待确认，请先检查余额变动');
     } else {
       toast('状态已更新');
     }
-    if (res.prize) onUpdate(res.prize);
+    if (res.prize) {
+      replaced = true;
+      await onUpdate(res.prize, { justPaid: paid && !res.already_paid });
+    } else {
+      restore();
+    }
   } catch (err) {
     restore();
     if (err.code === 'login_required') { location.href = loginUrl(); return; }
     toast(err.message, 'err');
+    if (err.code === 'hold_expired') {
+      replaced = true;
+      onExpired?.();
+      return;
+    }
     if (['payout_in_progress', 'payout_uncertain', 'payout_cancelled'].includes(err.code)) {
       try {
         const fresh = await api('/api/campaigns/' + encodeURIComponent(slug));
-        if (fresh.my_claim) onUpdate(fresh.my_claim);
+        if (fresh.my_claim) {
+          replaced = true;
+          await onUpdate(fresh.my_claim, { justPaid: false });
+        }
       } catch { /* 忽略同步失败 */ }
     }
+  } finally {
+    onEnd?.();
+    if (!replaced) onResume?.();
+  }
+}
+
+async function releaseLdcHold(slug, btn, onReleased, { onStart, onResume, onEnd } = {}) {
+  onStart?.();
+  const restore = busy(btn, '释放中…');
+  let released = false;
+  try {
+    await api('/api/campaigns/' + encodeURIComponent(slug) + '/release', { method: 'POST', body: {} });
+    toast('已释放名额');
+    released = true;
+    onReleased();
+  } catch (err) {
+    restore();
+    if (err.code === 'login_required') { location.href = loginUrl(); return; }
+    if (err.code === 'no_active_hold') {
+      toast(err.message || '名额已释放');
+      released = true;
+      onReleased();
+      return;
+    }
+    toast(err.message, 'err');
+  } finally {
+    onEnd?.();
+    if (!released) onResume?.();
   }
 }
 function errorView(e, retry) {
@@ -203,6 +356,7 @@ function sectionTitle(label, n) {
 
 /* ---------------- 首页 ---------------- */
 async function renderHome() {
+  const token = beginRender();
   setTheme('paper');
   document.title = SITE_NAME + ' · ' + SITE_SUBTITLE;
   const tally = h('div.tally');
@@ -222,11 +376,13 @@ async function renderHome() {
   try {
     data = await api('/api/campaigns');
   } catch (e) {
+    if (token !== renderToken) return;
     mount(list, errorView(e, renderHome));
     return;
   }
+  if (token !== renderToken) return;
   const all = data.campaigns;
-  const live = all.filter((c) => c.status === 'active' && c.remaining > 0);
+  const live = all.filter((c) => c.status === 'active' && (c.remaining > 0 || heldCount(c) > 0));
   const upcoming = all.filter((c) => c.status === 'upcoming');
   const done = all.filter((c) => c.status === 'ended' || soldOut(c));
   const left = live.reduce((n, c) => n + c.remaining, 0);
@@ -263,7 +419,11 @@ function windowCard(c, i, feature) {
     win,
     h('div.card-foot',
       h('h3', c.title),
-      h('span.cap', upcoming ? '共 ' + c.total + ' 份' : '剩余 ' + c.remaining + ' / ' + c.total),
+      h('span.cap', upcoming
+        ? '共 ' + c.total + ' 份'
+        : allHeld(c)
+          ? heldCount(c) + ' 份待激活 · 共 ' + c.total + ' 份'
+          : '剩余 ' + c.remaining + ' / ' + c.total),
       h('span.go', { 'aria-hidden': 'true' }, '→')));
   const view = mountPool('card', win, poolCfg(c), { style: c.style });
   card.addEventListener('pointerenter', () => view.call('stir'));
@@ -282,6 +442,7 @@ function idleWindow() {
 
 /* ---------------- 活动页 ---------------- */
 async function renderCampaign(slug) {
+  const token = beginRender();
   setTheme('room');
   const back = () => h('a.back', { href: '/', 'data-link': '' }, '← 全部活动');
   const holder = page(h('div.camp', back(), h('div.skeleton', { style: { height: '120px' } })));
@@ -289,10 +450,12 @@ async function renderCampaign(slug) {
   try {
     data = await api('/api/campaigns/' + encodeURIComponent(slug));
   } catch (e) {
+    if (token !== renderToken) return;
     if (e.status === 404) return renderNotFound('这个活动不存在，或者还没有发布。');
     mount(holder, h('div.camp', back(), errorView(e, () => renderCampaign(slug))));
     return;
   }
+  if (token !== renderToken) return;
   const c = data.campaign;
   const isCdk = c.type === 'cdk';
   const isDirect = c.type === 'direct';
@@ -303,14 +466,28 @@ async function renderCampaign(slug) {
 
   const room = mountPool('room', roomEl, poolCfg(c), { art: 'right', style: c.style, text: holder });
   const remainEl = h('span', String(c.remaining));
+  let statusChipEl = statusChip(c);
+  const heldChipEl = h('span.chip.dim');
+  const syncHeldChip = () => {
+    const n = heldCount(c);
+    heldChipEl.textContent = n + ' 份预留中';
+    heldChipEl.classList.toggle('hidden', !(isLdc && c.status === 'active' && c.remaining > 0 && n > 0));
+    if (statusChipEl.isConnected) {
+      const nextChip = statusChip(c);
+      statusChipEl.replaceWith(nextChip);
+      statusChipEl = nextChip;
+    }
+  };
+  syncHeldChip();
   const claimBox = h('div');
   const qLen = c.question ? [...c.question].length : 0;
   mount(holder, h('div.camp',
     back(),
     h('div.camp-head',
       h('div.camp-meta',
-        h('span.chip.solid', typeName(c)), ldcBadge(c), statusChip(c),
+        h('span.chip.solid', typeName(c)), ldcBadge(c), statusChipEl,
         h('span.chip', '剩余 ', remainEl, ' / ' + c.total),
+        heldChipEl,
         h('span.chip', c.min_trust_level > 0 ? '需要 ' + tlLabel(c.min_trust_level) + ' 及以上' : '所有信任等级'),
         c.starts_at && c.status === 'upcoming' ? h('span.chip', fmtTime(c.starts_at) + ' 开始') : null,
         c.closed_at ? h('span.chip.dim', fmtTime(c.closed_at) + ' 已结束') : (c.ends_at ? h('span.chip', fmtTime(c.ends_at) + ' 截止') : null)),
@@ -322,10 +499,113 @@ async function renderCampaign(slug) {
     claimBox));
 
   let settled = !!data.my_claim;      // 已经领到手了，就不再因为库存变化重画页面
+  let claiming = false;
+  let activeClaim = data.my_claim ?? null;
+  let holdBusyCount = 0;
+  let stopActiveHold = null;
+  const clearHoldTimer = () => { stopActiveHold?.(); stopActiveHold = null; };
+  onCleanup(clearHoldTimer);
+
+  const playReveal = async (prize) => {
+    root.classList.add('revealing');
+    await (room.call('reveal') ?? Promise.resolve());
+    if (token !== renderToken) return;
+    room.set(poolCfg(c));
+    revealCard(prize, slug, (latest) => {
+      if (token !== renderToken) return;
+      room.call('endReveal');
+      root.classList.remove('revealing');
+      showClaimed(latest);
+    }, () => {
+      if (token !== renderToken) return;
+      room.call('endReveal');
+      root.classList.remove('revealing');
+      renderCampaign(slug);
+    });
+  };
+
   const showClaimed = (prize) => {
     settled = true;
+    activeClaim = prize;
+    clearHoldTimer();
     if (prize.reward_type === 'ldc') {
       const st = prize.payout_status;
+      const isMasked = prize.amount_cents == null;
+      const timedHold = hasTimedHold(prize);
+      const refreshIfActive = () => { if (token === renderToken) renderCampaign(slug); };
+      const onRetryUpdate = async (next, meta) => {
+        if (token !== renderToken) return;
+        if (timedHold && !hasTimedHold(next) && c.ldc) {
+          c.ldc.held_count = Math.max(0, (Number(c.ldc.held_count) || 0) - 1);
+          syncHeldChip();
+        }
+        if (meta?.justPaid && isMasked) {
+          clearHoldTimer();
+          await playReveal(next);
+          return;
+        }
+        showClaimed(next);
+      };
+      if (timedHold) {
+        const probeHoldExpiry = async (isPaused) => {
+          const fresh = await api('/api/campaigns/' + encodeURIComponent(slug));
+          if (token !== renderToken) return true;
+          if (isPaused() || holdBusyCount > 0) return false;
+          const nextClaim = fresh.my_claim;
+          if (!nextClaim) {
+            toast('预留已到期，名额已退回奖池');
+            renderCampaign(slug);
+            return true;
+          }
+          if (!hasTimedHold(nextClaim) || nextClaim.id !== prize.id || nextClaim.hold_expires_at !== prize.hold_expires_at) {
+            if (fresh.campaign) {
+              c.remaining = fresh.campaign.remaining;
+              if (fresh.campaign.ldc) c.ldc = fresh.campaign.ldc;
+              remainEl.textContent = String(c.remaining);
+              syncHeldChip();
+              room.set(poolCfg(c, { frozen: room.cfg.frozen }));
+            }
+            showClaimed(nextClaim);
+            return true;
+          }
+          return false;
+        };
+        const bar = mountHoldBar(prize.hold_expires_at, probeHoldExpiry);
+        stopActiveHold = bar.stop;
+        const holdActions = [
+          h('a.btn.accent', { href: CREDIT_LOGIN_URL, target: '_blank', rel: 'noopener noreferrer' }, '前往登录积分站 ↗'),
+          h('button.btn.primary', {
+            type: 'button',
+            onclick: (e) => retryLdcPayout(slug, e.currentTarget, onRetryUpdate, {
+              onStart: () => { holdBusyCount++; bar.pause(); },
+              onEnd: () => { holdBusyCount = Math.max(0, holdBusyCount - 1); },
+              onResume: bar.resume,
+              onExpired: refreshIfActive,
+            }),
+          }, '已激活，重试领款'),
+          h('button.btn.ghost.sm', {
+            type: 'button',
+            onclick: (e) => releaseLdcHold(slug, e.currentTarget, refreshIfActive, {
+              onStart: () => { holdBusyCount++; bar.pause(); },
+              onEnd: () => { holdBusyCount = Math.max(0, holdBusyCount - 1); },
+              onResume: bar.resume,
+            }),
+          }, '放弃并释放名额'),
+        ];
+        mount(claimBox, h('div.prize.rise',
+          h('div.prize-head', h('span.pill'), h('span.cap', '名额预留中 · ' + fmtTime(prize.claimed_at)), payoutChip(st, prize)),
+          h('div.ldc-amount', { class: isMasked ? 'is-masked' : undefined }, fmtLdcOrMask(prize)),
+          bar.el,
+          h('div.ldc-meta',
+            h('div', '名额已为你保留，请先前往登录积分站激活账户后回来重试领款。'),
+            h('div.faint', '若你是 TL2 及以下青春版且未开通积分站，可直接释放名额给其他站友。'),
+            reloginSubLink()),
+          h('div.prize-foot',
+            h('span.faint', '也可在「我的奖品」里继续处理'),
+            h('div.ldc-actions', ...holdActions))));
+        return;
+      }
+
       const metaItems = [];
       const actions = [];
       if (st === 'paid') {
@@ -342,19 +622,26 @@ async function renderCampaign(slug) {
             const restore = busy(e.currentTarget, '刷新中…');
             try {
               const fresh = await api('/api/campaigns/' + encodeURIComponent(slug));
+              if (token !== renderToken) return;
               if (fresh.my_claim) showClaimed(fresh.my_claim);
-              else restore();
-            } catch (err) { restore(); toast(err.message, 'err'); }
+              else renderCampaign(slug);
+            } catch (err) { if (token === renderToken) { restore(); toast(err.message, 'err'); } }
           },
         }, '刷新状态'));
       } else if (st === 'failed') {
         metaItems.push(payoutErrorHint(prize, '发放失败，请稍后重试领款。'));
         if (prize.payout_error_code === 'username_mismatch') {
           metaItems.push(h('div', '如果你刚修改过 LINUX DO 用户名，请先重新登录刷新用户名，再点击重试领款。'));
+        } else if (prize.payout_error_code === 'recipient_not_found') {
+          metaItems.push(reloginSubLink());
         }
         actions.push(h('button.btn.accent', {
           type: 'button',
-          onclick: (e) => retryLdcPayout(slug, e.currentTarget, showClaimed),
+          onclick: (e) => retryLdcPayout(slug, e.currentTarget, onRetryUpdate, {
+            onStart: () => { holdBusyCount++; },
+            onEnd: () => { holdBusyCount = Math.max(0, holdBusyCount - 1); },
+            onExpired: refreshIfActive,
+          }),
         }, '重试领款'));
         if (prize.payout_error_code === 'username_mismatch') {
           actions.push(h('a.btn', {
@@ -372,8 +659,8 @@ async function renderCampaign(slug) {
         metaItems.push(h('div', '此笔红包发放已取消。'));
       }
       mount(claimBox, h('div.prize.rise',
-        h('div.prize-head', h('span.pill.open'), h('span.cap', '你已领取 · ' + fmtTime(prize.claimed_at)), payoutChip(st)),
-        h('div.ldc-amount', fmtLdc(prize.amount_cents)),
+        h('div.prize-head', h(isMasked ? 'span.pill' : 'span.pill.open'), h('span.cap', '你已领取 · ' + fmtTime(prize.claimed_at)), payoutChip(st, prize)),
+        h('div.ldc-amount', { class: isMasked ? 'is-masked' : undefined }, fmtLdcOrMask(prize)),
         h('div.ldc-meta', ...metaItems),
         h('div.prize-foot',
           h('span.faint', '可随时在「我的奖品」里再次查看'),
@@ -387,17 +674,62 @@ async function renderCampaign(slug) {
   };
   const notice = (text, cls, sub) => h('div.notice.rise', { class: cls }, h('div', text, sub ? h('small', sub) : null));
 
-  // 进行中或即将开始时，定期看一眼库存：别人领走一份，池子里就少一颗
-  if (c.status !== 'ended') {
+  let releaseHintEl = null;
+  let releaseTimer = null;
+  const clearReleaseTimer = () => { if (releaseTimer !== null) { clearTimeout(releaseTimer); releaseTimer = null; } };
+  onCleanup(clearReleaseTimer);
+  const scheduleReleaseRefresh = (nextAt) => {
+    clearReleaseTimer();
+    if (typeof nextAt !== 'number') return;
+    const delay = nextAt - Date.now() + 800;
+    if (delay > 0 && delay < 3600_000) {
+      releaseTimer = setTimeout(() => { if (token === renderToken && !settled && !claiming) renderCampaign(slug); }, delay);
+    }
+  };
+
+  // 进行中、即将开始或当前存在待激活预留时，定期同步库存与预留状态（兼容慢时钟客户端）
+  if (c.status !== 'ended' || hasTimedHold(activeClaim)) {
     const timer = setInterval(async () => {
-      if (document.hidden || root.classList.contains('revealing')) return;
+      if (document.hidden || root.classList.contains('revealing') || claiming) return;
       try {
-        const next = (await api('/api/campaigns/' + encodeURIComponent(slug))).campaign;
-        if ((next.status !== c.status || (next.remaining <= 0 && c.remaining > 0)) && !settled) { renderCampaign(slug); return; }
-        if (next.status === 'ended') clearInterval(timer);
-        if (next.remaining !== c.remaining) {
+        const res = await api('/api/campaigns/' + encodeURIComponent(slug));
+        if (token !== renderToken || claiming) return;
+        const next = res.campaign;
+        if (hasTimedHold(activeClaim) && holdBusyCount === 0) {
+          const nextClaim = res.my_claim;
+          if (!nextClaim) {
+            toast('预留已超时，名额已退回奖池');
+            renderCampaign(slug);
+            return;
+          }
+          if (!hasTimedHold(nextClaim) || nextClaim.id !== activeClaim.id || nextClaim.hold_expires_at !== activeClaim.hold_expires_at) {
+            c.remaining = next.remaining;
+            if (next.ldc) c.ldc = next.ldc;
+            remainEl.textContent = String(c.remaining);
+            syncHeldChip();
+            room.set(poolCfg(c, { frozen: room.cfg.frozen }));
+            showClaimed(nextClaim);
+            if (next.status === 'ended' && !hasTimedHold(nextClaim)) clearInterval(timer);
+            return;
+          }
+        }
+        const availabilityFlipped = (next.remaining <= 0) !== (c.remaining <= 0);
+        const heldChanged = heldCount(next) !== heldCount(c);
+        if ((next.status !== c.status || availabilityFlipped || (c.remaining <= 0 && heldChanged)) && !settled) {
+          renderCampaign(slug);
+          return;
+        }
+        if (next.status === 'ended' && !hasTimedHold(activeClaim)) clearInterval(timer);
+        if (next.ldc) c.ldc = next.ldc;
+        if (releaseHintEl && allHeld(c)) {
+          const hint = fmtApproxRelease(c.ldc.next_release_at);
+          releaseHintEl.textContent = hint ? '（' + hint + '）' : '';
+          scheduleReleaseRefresh(c.ldc.next_release_at);
+        }
+        if (next.remaining !== c.remaining || heldChanged) {
           c.remaining = next.remaining;
           remainEl.textContent = String(c.remaining);
+          syncHeldChip();
           room.set(poolCfg(c, { frozen: room.cfg.frozen }));
         }
       } catch { /* 下次再试 */ }
@@ -409,6 +741,17 @@ async function renderCampaign(slug) {
   if (c.status === 'ended') { mount(claimBox, notice('活动已经结束，感谢参与。')); return; }
   if (c.status === 'upcoming') { mount(claimBox, countdown(c, slug)); return; }
   if (c.remaining <= 0) {
+    if (allHeld(c)) {
+      const releaseHint = fmtApproxRelease(c.ldc.next_release_at);
+      releaseHintEl = h('span', releaseHint ? '（' + releaseHint + '）' : '');
+      mount(claimBox, h('div.notice.rise.hold',
+        h('div',
+          '当前暂无空闲名额 · 有 ' + heldCount(c) + ' 份名额待激活',
+          releaseHintEl,
+          h('small', '页面会自动刷新，有空余名额后将立即开放领取。'))));
+      scheduleReleaseRefresh(c.ldc.next_release_at);
+      return;
+    }
     mount(claimBox, notice(isLdc ? '红包已经被领完了，下次早点来。' : isGacha ? '扭蛋机已经被扭空了，下次早点来。' : '这一池已经被领完了，下次早点来。'));
     return;
   }
@@ -486,32 +829,54 @@ async function renderCampaign(slug) {
     msg.textContent = '';
     const busyText = isDirect ? (isLdc ? '拆开中…' : '领取中…') : isCdk ? (isLdc ? '兑换发放中…' : '兑换中…') : (isLdc ? '验证并拆红包…' : '验证中…');
     const restore = busy(btn, busyText);
+    claiming = true;
     try {
       const res = await api('/api/campaigns/' + encodeURIComponent(slug) + '/claim', { method: 'POST', body: payload });
+      if (token !== renderToken) return;
       if (res.already) {
-        toast('你已经领过这个活动的福利了');
+        toast(hasTimedHold(res.prize) ? '你已有一个待激活的预留名额' : '你已经领过这个活动的福利了');
         showClaimed(res.prize);
         return;
       }
       settled = true;
-      msg.className = 'msg ok';
-      msg.textContent = isDirect ? (isLdc ? '抢到了！' : '领取成功') : isCdk ? 'CDK 有效' : '答对了';
       c.remaining = Math.max(0, c.remaining - 1);
       remainEl.textContent = String(c.remaining);
+      const deferredLdcFailed = res.prize.reward_type === 'ldc' &&
+        res.prize.payout_status === 'failed' &&
+        (res.prize.amount_cents == null || isRecipientNotFoundHold(res.prize));
+      if (deferredLdcFailed) {
+        if (c.ldc && hasTimedHold(res.prize)) {
+          c.ldc.held_count = (Number(c.ldc.held_count) || 0) + 1;
+        }
+        syncHeldChip();
+        room.set(poolCfg(c));
+        showClaimed(res.prize);
+        return;
+      }
+      syncHeldChip();
+      msg.className = 'msg ok';
+      msg.textContent = isDirect ? (isLdc ? '抢到了！' : '领取成功') : isCdk ? 'CDK 有效' : '答对了';
       await sleep(reduceMotion ? 0 : 420);
+      if (token !== renderToken) return;
       // 揭晓：熄灯，属于你的那一颗飞到面前打开（扭蛋机：先转旋钮出蛋，再飞到面前拧开）
-      root.classList.add('revealing');
-      await (room.call('reveal') ?? Promise.resolve());
-      room.set(poolCfg(c));
-      revealCard(res.prize, slug, (latest) => {
-        room.call('endReveal');
-        root.classList.remove('revealing');
-        showClaimed(latest);
-      });
+      await playReveal(res.prize);
     } catch (err) {
+      if (token !== renderToken) return;
       restore();
       msg.className = 'msg';
-      msg.textContent = err.message;
+      if (err.code === 'recipient_not_found') {
+        msg.replaceChildren(
+          err.message || '未找到你的 LINUX DO Credit 账户，请先登录积分站激活后再试。',
+          h('span.msg-links',
+            h('a', { href: CREDIT_LOGIN_URL, target: '_blank', rel: 'noopener noreferrer' }, '前往登录积分站 ↗'),
+            h('a', {
+              href: loginUrl(),
+              onclick: (ev) => { ev.currentTarget.href = loginUrl(); },
+            }, '刚改过用户名？重新登录刷新')),
+        );
+        return;
+      }
+      msg.replaceChildren(err.message);
       if ((err.code === 'wrong_answer' || err.code === 'invalid_code') && field && input) {
         room.call('shock', 1);
         field.classList.remove('shake'); void field.offsetWidth; field.classList.add('shake');
@@ -538,31 +903,49 @@ async function renderCampaign(slug) {
       } else if (err.code === 'login_required') {
         location.href = loginUrl();
       } else if (['sold_out', 'ended', 'not_started', 'not_found'].includes(err.code)) {
-        setTimeout(() => renderCampaign(slug), 1500);
+        const reload = setTimeout(() => { if (token === renderToken) renderCampaign(slug); }, 1500);
+        onCleanup(() => clearTimeout(reload));
       }
+    } finally {
+      claiming = false;
     }
   });
 }
 
-function revealCard(prize, slug, onClose) {
+function revealCard(prize, slug, onClose, onExpired) {
+  const revealToken = renderToken;
   let current = prize;
+  let closed = false;
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   const card = h('div.reveal-card');
   const el = h('div.reveal', { role: 'dialog', 'aria-modal': 'true', 'aria-label': '你的福利' }, card);
-  function close() {
+  const isAlive = () => !closed && revealToken === renderToken && el.isConnected;
+  function dismiss() {
+    closed = true;
     document.removeEventListener('keydown', onKey);
     el.remove();
+  }
+  function close() {
+    if (!isAlive()) return;
+    dismiss();
     onClose(current);
+  }
+  function expire() {
+    if (!isAlive()) return;
+    dismiss();
+    if (onExpired) onExpired();
+    else onClose(current);
   }
 
   let focusTarget = null;
   if (prize.reward_type === 'ldc') {
     const drawLdc = (p, animate) => {
       current = p;
-      const amountText = fmtLdc(p.amount_cents);
-      const codeEl = animate
+      const isMasked = p.amount_cents == null;
+      const amountText = fmtLdcOrMask(p);
+      const codeEl = animate && !isMasked
         ? h('div.reveal-code', [...amountText].map((ch, i) => h('span', { style: { '--i': String(i) } }, ch)))
-        : h('div.reveal-code', amountText);
+        : h('div.reveal-code', { class: isMasked ? 'is-masked' : undefined }, amountText);
       const st = p.payout_status;
       const meta = [];
       const actions = [];
@@ -579,10 +962,15 @@ function revealCard(prize, slug, onClose) {
         meta.push(payoutErrorHint(p, '发放失败，你可以重试领款。'));
         if (p.payout_error_code === 'username_mismatch') {
           meta.push(h('div', '请先重新登录刷新用户名，再点击重试领款。'));
+        } else if (p.payout_error_code === 'recipient_not_found') {
+          meta.push(reloginSubLink());
         }
         primaryBtn = h('button.btn.accent.lg', {
           type: 'button',
-          onclick: (e) => retryLdcPayout(slug, e.currentTarget, (next) => drawLdc(next, false)),
+          onclick: (e) => retryLdcPayout(slug, e.currentTarget, (next) => {
+            if (!isAlive()) return;
+            drawLdc(next, next.payout_status === 'paid');
+          }, { onExpired: expire }),
         }, '重试领款');
         actions.push(primaryBtn);
         if (p.payout_error_code === 'username_mismatch') {
@@ -608,7 +996,7 @@ function revealCard(prize, slug, onClose) {
       mount(card,
         h('div.cap', '属于你的 LDC 红包'),
         codeEl,
-        payoutChip(st),
+        payoutChip(st, p),
         h('div.ldc-meta.reveal-meta', ...meta),
         h('div.reveal-actions', ...actions),
         h('div.faint', '之后可以在「我的奖品」里再次查看'));
@@ -632,7 +1020,7 @@ function revealCard(prize, slug, onClose) {
 
   document.body.append(el);
   document.addEventListener('keydown', onKey);
-  onCleanup(() => { document.removeEventListener('keydown', onKey); el.remove(); });
+  onCleanup(dismiss);
   focusTarget?.focus({ preventScroll: true });
 }
 
@@ -647,7 +1035,11 @@ function countdown(c, slug) {
   const cols = units.map(([label], i) => h('div', nums[i], h('span.cap', label)));
   const tick = () => {
     const left = Math.max(0, Math.floor((c.starts_at - Date.now()) / 1000));
-    if (left <= 0) { clearInterval(timer); setTimeout(() => renderCampaign(slug), 800); }
+    if (left <= 0) {
+      clearInterval(timer);
+      const reload = setTimeout(() => renderCampaign(slug), 800);
+      onCleanup(() => clearTimeout(reload));
+    }
     units.forEach(([, sec], i) => {
       const v = i === 0 ? Math.floor(left / sec) : Math.floor((left % units[i - 1][1]) / sec);
       const s = pad2(v);
@@ -668,6 +1060,7 @@ function countdown(c, slug) {
 
 /* ---------------- 我的奖品 ---------------- */
 async function renderMine() {
+  const token = beginRender();
   setTheme('paper');
   document.title = '我的奖品 · ' + SITE_NAME;
   const head = (n) => h('div.mine-head',
@@ -680,33 +1073,130 @@ async function renderMine() {
   const holder = page(h('div.wrap', head(), h('div.skeleton', { style: { height: '180px' } })));
   try {
     const { claims } = await api('/api/my/claims');
+    if (token !== renderToken) return;
     if (!claims.length) {
       mount(holder, h('div.wrap', head(0), h('div.empty.rise', h('div.big', '还没有打开过胶囊'), h('p', '答对一道谜题、兑换一个 CDK，或拆开一个红包，它就会出现在这里。'), h('a.btn.primary', { href: '/', 'data-link': '' }, roll('去看看活动')))));
       return;
     }
+    const MINE_PROBE_COOLDOWN_MS = 4000;
+    let busyOps = 0;
+    const holdBars = new Set();
+    let mineProbeInFlight = null;
+    let lastMineProbeAt = 0;
+    let lastMineProbeData = null;
+
+    const beginMineOp = () => {
+      if (busyOps++ === 0) {
+        for (const b of holdBars) b.pause();
+      }
+    };
+    const endMineOp = () => {
+      if (busyOps > 0 && --busyOps === 0) {
+        for (const b of holdBars) b.resume();
+      }
+    };
+    const fetchCoalescedMineClaims = () => {
+      if (mineProbeInFlight) return mineProbeInFlight;
+      const now = Date.now();
+      if (lastMineProbeData && now - lastMineProbeAt < MINE_PROBE_COOLDOWN_MS) {
+        return Promise.resolve(lastMineProbeData);
+      }
+      const req = api('/api/my/claims').then((fresh) => {
+        lastMineProbeData = fresh;
+        lastMineProbeAt = Date.now();
+        return fresh;
+      }).finally(() => {
+        if (mineProbeInFlight === req) mineProbeInFlight = null;
+      });
+      mineProbeInFlight = req;
+      return req;
+    };
+
     const renderTicket = (x, i) => {
-      const pill = h('span.pill.open', { 'aria-hidden': 'true', style: { '--c': PALETTE[Math.floor(seeded(x.campaign_slug)() * PALETTE.length)] } });
+      const timedHold = hasTimedHold(x);
+      const isMasked = x.reward_type === 'ldc' && x.amount_cents == null;
+      const pill = h(timedHold || isMasked ? 'span.pill' : 'span.pill.open', {
+        'aria-hidden': 'true',
+        style: { '--c': PALETTE[Math.floor(seeded(x.campaign_slug)() * PALETTE.length)] },
+      });
       const info = h('div', { style: { 'min-width': '0' } },
         h('a.ticket-title', { href: '/c/' + x.campaign_slug, 'data-link': '' }, x.campaign_title),
-        h('div.cap', '领取于 ' + fmtTime(x.claimed_at)));
+        h('div.cap', (timedHold ? '预留于 ' : '领取于 ') + fmtTime(x.claimed_at)));
       if (x.reward_type !== 'ldc') {
         return h('article.ticket.rise', { style: { '--i': String(i + 1) } }, pill, info, h('div.code', richText(x.content)), copyBtn(x.content));
       }
       const st = x.payout_status;
       const details = [];
       const actions = [];
-      if (st === 'paid') {
+      let stopTicketHold = null;
+      const refreshMineIfActive = () => { if (token === renderToken) renderMine(); };
+      if (timedHold) {
+        const probeMineHold = async (isPaused) => {
+          const fresh = await fetchCoalescedMineClaims();
+          if (token !== renderToken) return true;
+          if (isPaused() || busyOps > 0) return false;
+          const next = fresh.claims.find((item) => item.id === x.id);
+          if (!next || !hasTimedHold(next) || next.hold_expires_at !== x.hold_expires_at) {
+            renderMine();
+            return true;
+          }
+          return false;
+        };
+        const bar = mountHoldBar(x.hold_expires_at, probeMineHold, { sm: true });
+        holdBars.add(bar);
+        if (busyOps > 0) bar.pause();
+        stopTicketHold = () => { holdBars.delete(bar); bar.stop(); };
+        onCleanup(() => holdBars.delete(bar));
+        details.push(
+          bar.el,
+          h('div', '请先前往登录积分站激活后再试；未开通积分站可直接释放名额。'),
+          reloginSubLink('/me'),
+        );
+        actions.push(
+          h('a.btn.sm.accent', { href: CREDIT_LOGIN_URL, target: '_blank', rel: 'noopener noreferrer' }, '登录积分站 ↗'),
+          h('button.btn.sm.primary', {
+            type: 'button',
+            onclick: (e) => retryLdcPayout(x.campaign_slug, e.currentTarget, (updated) => {
+              if (token !== renderToken) return;
+              stopTicketHold?.();
+              article.replaceWith(renderTicket({ ...x, ...updated }, i));
+            }, {
+              onStart: beginMineOp,
+              onEnd: endMineOp,
+              onExpired: refreshMineIfActive,
+            }),
+          }, '重试领款'),
+          h('button.btn.sm.ghost', {
+            type: 'button',
+            onclick: (e) => releaseLdcHold(x.campaign_slug, e.currentTarget, () => {
+              stopTicketHold?.();
+              refreshMineIfActive();
+            }, {
+              onStart: beginMineOp,
+              onEnd: endMineOp,
+            }),
+          }, '释放名额'),
+        );
+      } else if (st === 'paid') {
         details.push(h('div.mono', x.trade_no ? '流水号 ' + x.trade_no : '已发放到 Credit 账户'));
         if (x.trade_no) actions.push(copyBtn(x.trade_no, 'btn.sm', '复制流水号'));
       } else if (st === 'pending') {
         details.push(h('div', '正在发放中，请稍候刷新'));
-        actions.push(h('button.btn.sm', { type: 'button', onclick: () => renderMine() }, '刷新'));
+        actions.push(h('button.btn.sm', { type: 'button', onclick: refreshMineIfActive }, '刷新'));
       } else if (st === 'failed') {
         details.push(payoutErrorHint(x, '发放失败，请重试领款'));
+        if (x.payout_error_code === 'recipient_not_found') {
+          details.push(reloginSubLink('/me'));
+        }
         actions.push(h('button.btn.sm.accent', {
           type: 'button',
           onclick: (e) => retryLdcPayout(x.campaign_slug, e.currentTarget, (updated) => {
+            if (token !== renderToken) return;
             article.replaceWith(renderTicket({ ...x, ...updated }, i));
+          }, {
+            onStart: beginMineOp,
+            onEnd: endMineOp,
+            onExpired: refreshMineIfActive,
           }),
         }, '重试领款'));
         if (x.payout_error_code === 'username_mismatch') {
@@ -722,7 +1212,9 @@ async function renderMine() {
         pill,
         info,
         h('div.ticket-ldc',
-          h('div.ticket-ldc-head', h('span.ldc-amount.sm', fmtLdc(x.amount_cents)), payoutChip(st)),
+          h('div.ticket-ldc-head',
+            h('span.ldc-amount.sm', { class: isMasked ? 'is-masked' : undefined }, fmtLdcOrMask(x)),
+            payoutChip(st, x)),
           h('div.ldc-meta.sm', ...details)),
         actions.length ? h('div.ldc-actions', ...actions) : h('span'));
       return article;
@@ -732,12 +1224,14 @@ async function renderMine() {
       h('div.tickets', ...claims.map((x, i) => renderTicket(x, i)))));
     mountPool('card', shelf, { seed: 'mine-' + me.username, total: claims.length, remaining: claims.length, status: 'mine' });
   } catch (e) {
+    if (token !== renderToken) return;
     if (e.status === 401) { me = null; renderNav(); return renderMine(); }
     mount(holder, h('div.wrap', head(), errorView(e, renderMine)));
   }
 }
 
 function renderNotFound(text = '你要找的页面不在这里。') {
+  beginRender();
   setTheme('paper');
   document.title = '找不到页面 · ' + SITE_NAME;
   page(h('div.wrap', { style: { 'padding-top': '8vh' } },

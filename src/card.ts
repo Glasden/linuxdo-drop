@@ -19,7 +19,7 @@ export interface CardInput {
   starts_at: number | null;
   ends_at: number | null;
   closed_at?: number | null;
-  ldc?: PublicLdcInfo | null;
+  ldc?: (Pick<PublicLdcInfo, "split_mode" | "total_cents" | "unit_cents"> & { held_count?: number }) | null;
   brand?: string;
 }
 
@@ -281,8 +281,15 @@ function floorHalf(h: FloorHalf): string {
 
 export function renderCard(card: CardInput, now: number): string {
   const total = Math.max(0, card.total), remaining = Math.max(0, Math.min(total, card.remaining));
+  const heldCount = card.reward_type === "ldc" ? Math.max(0, card.ldc?.held_count ?? 0) : 0;
   const soldOut = remaining <= 0;
-  const state = card.status === "upcoming" ? "upcoming" : card.status === "ended" ? "ended" : soldOut ? "soldout" : "active";
+  const state = card.status === "upcoming"
+    ? "upcoming"
+    : card.status === "ended"
+      ? "ended"
+      : soldOut
+        ? (heldCount > 0 ? "held" : "soldout")
+        : "active";
 
   // 机器的状态，同 gacha-core.js 的 set()：球仓里是还剩的，地上的空壳是已经被领走的
   let count = visibleCount(remaining, total, CAP), spent = visibleCount(total - remaining, total, CAP), big = pad2(remaining), frost = false, float = false;
@@ -313,7 +320,7 @@ export function renderCard(card: CardInput, now: number): string {
 
   // 文字
   const titleLines = wrap(card.title || "未命名活动", 44, W - PAD * 2, 2);
-  const statusText = { upcoming: "未开始", active: "进行中", soldout: "已领完", ended: "已结束" }[state];
+  const statusText = { upcoming: "未开始", active: "进行中", held: "待激活", soldout: "已领完", ended: "已结束" }[state];
   const isLdc = card.reward_type === "ldc" && card.ldc != null;
   const gateText = card.type === "riddle" ? "谜题" : card.type === "cdk" ? "CDK 兑换" : "直接领取";
   const typeText = isLdc
@@ -333,7 +340,13 @@ export function renderCard(card: CardInput, now: number): string {
   const o: string[] = [];
   o.push('<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" role="img" aria-labelledby="t d">');
   o.push('<title id="t">' + esc(card.title) + " · " + statusText + '</title><desc id="d">' +
-    esc(descType + "；" + (state === "upcoming" ? "共 " + total + " 份" : "剩余 " + remaining + "/" + total + " 份") + "；" + timeText + "；数据截至 " + updated + "（UTC+8）") + "</desc>");
+    esc(
+      descType + "；" +
+      (state === "upcoming"
+        ? "共 " + total + " 份"
+        : "剩余 " + remaining + "/" + total + " 份" + (state === "held" ? "（" + heldCount + " 份待激活）" : "")) +
+      "；" + timeText + "；数据截至 " + updated + "（UTC+8）",
+    ) + "</desc>");
   o.push("<style>" +
     '@font-face{font-family:CardNum;font-weight:900;src:url(data:font/woff2;base64,' + CARD_NUM_FONT + ') format("woff2")}' +
     '@font-face{font-family:CardMono;font-weight:500;src:url(data:font/woff2;base64,' + CARD_MONO_FONT + ') format("woff2")}' +
@@ -473,8 +486,9 @@ export function renderCard(card: CardInput, now: number): string {
   o.push('<g transform="translate(' + px + ' 36)"><rect width="' + pillW + '" height="42" rx="21" fill="' + PAPER + '" fill-opacity=".06" stroke="' + PAPER + '" stroke-opacity=".16"/>');
   if (state === "active") o.push('<circle class="ping" cx="23" cy="21" r="6" fill="' + ACCENT + '"/><circle cx="23" cy="21" r="6" fill="' + ACCENT + '"/>');
   else if (state === "upcoming") o.push('<circle cx="23" cy="21" r="5.5" fill="none" stroke="' + PAPER + '" stroke-width="2"/>');
+  else if (state === "held") o.push('<circle cx="23" cy="21" r="5.5" fill="none" stroke="' + ACCENT + '" stroke-width="2"/>');
   else o.push('<circle cx="23" cy="21" r="6" fill="' + PAPER + '" fill-opacity=".35"/>');
-  o.push('<text class="c" x="40" y="29.5" font-size="24" font-weight="600" fill="' + PAPER + '" fill-opacity="' + (live ? ".92" : ".6") + '">' + statusText + "</text></g>");
+  o.push('<text class="c" x="40" y="29.5" font-size="24" font-weight="600" fill="' + PAPER + '" fill-opacity="' + (live || state === "held" ? ".92" : ".6") + '">' + statusText + "</text></g>");
   o.push('<text class="c" font-size="44" font-weight="700" fill="' + PAPER + '">' +
     titleLines.map((l, i) => '<tspan x="' + PAD + '" y="' + (140 + i * 54) + '">' + esc(l) + "</tspan>").join("") + "</text>");
 

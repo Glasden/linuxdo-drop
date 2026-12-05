@@ -120,12 +120,42 @@ describe("SqliteD1Database adapter & migrations", () => {
         "0001_initial.sql",
         "0002_campaign_style.sql",
         "0003_ldc_redpackets.sql",
+        "0004_ldc_hold_grace.sql",
       ]);
       expect(firstRun.skipped).toEqual([]);
 
       const secondRun = runMigrations(db, MIGRATIONS_DIR);
       expect(secondRun.applied).toEqual([]);
       expect(secondRun.skipped).toEqual(firstRun.applied);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("0004 migration marks pre-existing LDC claims hold_exempt = 1 while keeping prize and new claims at 0", () => {
+    const db = SqliteD1Database.open(":memory:");
+    try {
+      for (const name of ["0001_initial.sql", "0002_campaign_style.sql", "0003_ldc_redpackets.sql"]) {
+        db.rawDb.exec(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+      }
+      db.rawDb.exec(`
+        INSERT INTO users (id, username, name, trust_level, active, silenced) VALUES (1, 'u1', 'U1', 2, 1, 0);
+        INSERT INTO campaigns (id, slug, title, type, reward_type, created_at, updated_at)
+        VALUES (1, 'p', 'P', 'direct', 'prize', 1000, 1000);
+        INSERT INTO prizes (id, campaign_id, content) VALUES (1, 1, 'gift');
+        INSERT INTO claims (id, campaign_id, user_id, prize_id, claimed_at) VALUES (10, 1, 1, 1, 1000);
+        INSERT INTO campaigns (id, slug, title, type, reward_type, ldc_split_mode, ldc_total_cents, ldc_count, created_at, updated_at)
+        VALUES (2, 'l', 'L', 'direct', 'ldc', 'fixed', 100, 1, 1000, 1000);
+        INSERT INTO ldc_slots (id, campaign_id, seq, amount_cents) VALUES (2, 2, 1, 100);
+        INSERT INTO claims (id, campaign_id, user_id, ldc_slot_id, claimed_at, ldc_amount_cents, payout_status, out_trade_no, payout_error_code, payout_attempts, payout_started_at)
+        VALUES (20, 2, 1, 2, 1000, 100, 'failed', 'hb_pre_0004', 'recipient_not_found', 1, 1000);
+      `);
+      db.rawDb.exec(readFileSync(join(MIGRATIONS_DIR, "0004_ldc_hold_grace.sql"), "utf8"));
+      const rows = db.rawDb.prepare("SELECT id, hold_exempt FROM claims ORDER BY id").all();
+      expect(rows).toEqual([
+        { id: 10, hold_exempt: 0 },
+        { id: 20, hold_exempt: 1 },
+      ]);
     } finally {
       db.close();
     }
@@ -591,7 +621,7 @@ describe("Local HTTP server end-to-end", () => {
       expect(aliceLdc.prize.payout_status).toBe("paid");
       expect(aliceLdc.prize.trade_no).toMatch(/^TRD_hb_/);
 
-      // Simulate upstream failure for Bob, then admin retries successfully
+      // Simulate upstream failure for Bob -> masked hold, then admin retries successfully
       failNextPayout = true;
       const ldcClaimBob = await fetch(`${url}/api/campaigns/ldc-demo/claim`, {
         method: "POST",
@@ -599,15 +629,70 @@ describe("Local HTTP server end-to-end", () => {
       });
       expect(ldcClaimBob.status).toBe(200);
       const bobLdc = await readJson<{
-        prize: { id: number; payout_status: string; payout_error_code: string };
+        prize: {
+          id: number;
+          payout_status: string;
+          payout_error_code: string;
+          amount_cents: number | null;
+          content: string | null;
+          hold_expires_at: number | null;
+        };
       }>(ldcClaimBob);
       expect(bobLdc.prize.payout_status).toBe("failed");
       expect(bobLdc.prize.payout_error_code).toBe("recipient_not_found");
+      expect(bobLdc.prize.amount_cents).toBeNull();
+      expect(bobLdc.prize.content).toBeNull();
+      expect(bobLdc.prize.hold_expires_at).not.toBeNull();
 
       const adminRetry = await adminJson(`/api/admin/claims/${bobLdc.prize.id}/retry-payout`, "POST", {});
       expect(adminRetry.status).toBe(200);
-      expect((await readJson<{ claim: { payout_status: string } }>(adminRetry)).claim.payout_status).toBe("paid");
+      expect((await readJson<{ claim: { payout_status: string; hold_expires_at: number | null } }>(adminRetry)).claim)
+        .toMatchObject({ payout_status: "paid", hold_expires_at: null });
       expect(payoutRequests).toHaveLength(3);
+
+      // 3b) Voluntary release + anti-camping 0s rollback on SQLite local server
+      const createHoldCamp = await adminJson("/api/admin/campaigns", "POST", {
+        slug: "ldc-hold-local",
+        title: "本地宽限释放",
+        type: "direct",
+        reward_type: "ldc",
+        ldc_split_mode: "fixed",
+        ldc_total_cents: 100,
+        ldc_count: 1,
+        ldc_hold_minutes: 5,
+        published: true,
+      });
+      expect(createHoldCamp.status).toBe(201);
+      failNextPayout = true;
+      const holdFirst = await fetch(`${url}/api/campaigns/ldc-hold-local/claim`, {
+        method: "POST",
+        headers: { Origin: url, Cookie: bobCookie },
+      });
+      expect(holdFirst.status).toBe(200);
+      const relRes = await fetch(`${url}/api/campaigns/ldc-hold-local/release`, {
+        method: "POST",
+        headers: { Origin: url, Cookie: bobCookie },
+      });
+      expect(relRes.status).toBe(200);
+      expect(await readJson(relRes)).toEqual({ ok: true, released: true });
+
+      failNextPayout = true;
+      const holdSecond = await fetch(`${url}/api/campaigns/ldc-hold-local/claim`, {
+        method: "POST",
+        headers: { Origin: url, Cookie: bobCookie },
+      });
+      expect(holdSecond.status).toBe(409);
+      const holdSecondBody = await readJson<{ error: { code: string } }>(holdSecond);
+      expect(holdSecondBody.error.code).toBe("recipient_not_found");
+
+      // After activating Credit, Bob wins immediately
+      const holdThird = await fetch(`${url}/api/campaigns/ldc-hold-local/claim`, {
+        method: "POST",
+        headers: { Origin: url, Cookie: bobCookie },
+      });
+      expect(holdThird.status).toBe(200);
+      expect((await readJson<{ prize: { payout_status: string; amount_cents: number } }>(holdThird)).prize)
+        .toMatchObject({ payout_status: "paid", amount_cents: 100 });
 
       // 4) Dynamic SVG Card rendering + XML-escaped CARD_BRAND + HEAD + caching
       const cardRes = await fetch(`${url}/card/ldc-demo.svg`);
@@ -804,6 +889,7 @@ describe("scripts/sync-config.mjs", () => {
         'ALLOW_HTTP=""',
         'LDC_CLIENT_ID="ldc-id"',
         'LDC_CLIENT_SECRET="ldc-super-secret"',
+        'LDC_HOLD_GRACE_MINUTES="15"',
         'CF_WORKER_NAME="my-cdk-worker"',
         'CF_D1_DATABASE_NAME="my-cdk-db"',
         'CF_D1_DATABASE_ID="11111111-2222-3333-4444-555555555555"',
@@ -831,6 +917,7 @@ describe("scripts/sync-config.mjs", () => {
     expect(parsedDevVars.LINUXDO_CLIENT_SECRET).toBe("ld-super-secret");
     expect(parsedDevVars.SESSION_SECRET).toBe("session-super-secret");
     expect(parsedDevVars.LDC_CLIENT_SECRET).toBe("ldc-super-secret");
+    expect(parsedDevVars.LDC_HOLD_GRACE_MINUTES).toBe("15");
 
     const wranglerRaw = readFileSync(wranglerOut, "utf8");
     // Secrets must NEVER appear in wrangler.local.jsonc
@@ -854,6 +941,7 @@ describe("scripts/sync-config.mjs", () => {
       SITE_SUBTITLE: "一起领福利",
       SITE_FOOTER: "社区维护",
       CARD_BRAND: "OPEN · CDK",
+      LDC_HOLD_GRACE_MINUTES: "15",
     });
 
     // CLI dry-run smoke test

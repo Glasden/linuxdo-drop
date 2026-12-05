@@ -114,6 +114,7 @@ a:hover .roll > span, button:hover:not(:disabled) .roll > span, a:hover .roll::a
 }
 .notice .ico { flex: none; font-size: 17px; line-height: 1.4; }
 .notice.warn, .notice.red { color: var(--warn-fg); }
+.notice.hold { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .notice small { display: block; margin-top: 4px; color: var(--fg-3); font-size: 13px; }
 
 .empty { padding: clamp(40px, 8vw, 88px) 24px; text-align: center; border: 1px dashed var(--line); border-radius: var(--r-win); color: var(--fg-2); }
@@ -195,6 +196,8 @@ a.card:hover .win { transform: scale(.99); }
 .win-top .cap { margin-left: auto; color: rgba(241, 240, 235, .6); }
 .win .chip { border-color: rgba(241, 240, 235, .26); color: var(--bone); background: rgba(14, 15, 18, .35); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
 .win .chip.live { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.win .chip.gold { border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--bone); }
+.win .chip.gold .dot { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
 .win .chip.ldc { border-color: color-mix(in srgb, var(--accent) 55%, transparent); color: var(--accent); background: rgba(14, 15, 18, .45); }
 .win .chip.dim { color: rgba(241, 240, 235, .6); }
 .go { flex: none; display: grid; place-items: center; width: clamp(42px, 3.6vw, 56px); aspect-ratio: 1; border-radius: 50%; border: 1px solid var(--line); font-size: 19px; transition: background-color .3s, color .3s, border-color .3s, transform .5s var(--ease-spring); }
@@ -260,6 +263,8 @@ a.card:hover .go { background: var(--fg); color: var(--bg); border-color: var(--
 .msg { min-height: 1.5em; padding: 0 6px; font-size: 14px; color: var(--warn-fg); }
 .msg.ok { color: var(--accent); }
 .msg.faint { color: var(--fg-3); }
+.msg-links { display: inline-flex; flex-wrap: wrap; gap: 6px 10px; margin-left: 8px; color: var(--fg-2); }
+.msg-links a { color: var(--fg); }
 .shake { animation: shake .45s var(--ease); }
 
 .count { display: flex; align-items: flex-start; gap: clamp(8px, 1.6vw, 22px); }
@@ -277,7 +282,16 @@ a.card:hover .go { background: var(--fg); color: var(--bg); border-color: var(--
 
 .ldc-amount { font: 800 clamp(30px, 4.4vw, 52px)/1.05 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -.02em; color: var(--accent); }
 :root:not([data-theme="room"]) .ldc-amount { color: var(--fg); }
+.ldc-amount.is-masked { font-family: var(--sans); font-size: clamp(22px, 2.8vw, 32px); font-weight: 700; letter-spacing: -.01em; color: var(--fg); }
 .ldc-amount.sm { font-size: clamp(18px, 1.8vw, 24px); line-height: 1.15; }
+.ldc-amount.sm.is-masked { font-size: 16px; }
+.ldc-hold-bar { display: inline-flex; align-items: center; gap: 8px; justify-self: start; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); font-size: 13px; color: var(--fg); font-variant-numeric: tabular-nums; }
+.ldc-hold-bar .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+:root:not([data-theme="room"]) .ldc-hold-bar .dot { background: var(--fg); }
+.ldc-hold-bar.sm { padding: 4px 10px; font-size: 12px; }
+.ldc-sub-link { font-size: 13px; color: var(--fg-3); }
+.ldc-sub-link a { color: var(--fg-2); }
+.ldc-sub-link a:hover { color: var(--fg); }
 .ldc-meta { display: grid; gap: 6px; font-size: 14px; line-height: 1.5; color: var(--fg-2); }
 .ldc-meta.sm { font-size: 13px; }
 .ldc-meta.reveal-meta { justify-items: center; max-width: 44em; color: rgba(241, 240, 235, .78); animation: fade-up .8s var(--ease) .35s both; }
@@ -301,6 +315,7 @@ a.card:hover .go { background: var(--fg); color: var(--bg); border-color: var(--
 .reveal-card { display: grid; justify-items: center; gap: clamp(14px, 2.4vh, 24px); width: min(880px, 100%); text-align: center; }
 .reveal-card .cap { color: rgba(241, 240, 235, .6); animation: fade-up .8s var(--ease) both; }
 .reveal-code { font: 500 clamp(22px, 4.6vw, 62px)/1.25 var(--mono); color: var(--accent); white-space: pre-wrap; overflow-wrap: anywhere; text-shadow: 0 0 40px color-mix(in srgb, var(--accent) 45%, transparent); }
+.reveal-code.is-masked { font-family: var(--sans); font-size: clamp(24px, 3.2vw, 40px); font-weight: 700; color: var(--bone); text-shadow: none; }
 .reveal-code.long { font-size: clamp(15px, 1.8vw, 22px); text-align: left; max-height: 34vh; overflow: auto; text-shadow: none; }
 .reveal-code span { display: inline-block; white-space: pre; animation: glyph .7s var(--ease) both; animation-delay: calc(var(--i) * 28ms + 120ms); }
 .reveal-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; animation: fade-up .8s var(--ease) .5s both; }
@@ -438,5 +453,5 @@ a.card:hover .go { background: var(--fg); color: var(--bg); border-color: var(--
   .reveal { padding-top: 38vh; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0s !important; transition-duration: .01ms !important; }
+  *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }

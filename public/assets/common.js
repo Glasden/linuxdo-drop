@@ -61,7 +61,9 @@ export async function api(path, { method = 'GET', body } = {}) {
   try { data = await res.json(); } catch { /* 非 JSON */ }
   if (!res.ok) {
     const e = data && data.error;
-    throw new ApiError(e?.code || 'http_' + res.status, e?.message || '请求失败（' + res.status + '）', res.status, data);
+    const code = (typeof e === 'string' ? e : e?.code) || 'http_' + res.status;
+    const msg = (typeof e === 'string' ? data?.message : e?.message) || data?.message || '请求失败（' + res.status + '）';
+    throw new ApiError(code, msg, res.status, data);
   }
   return data;
 }
@@ -178,6 +180,22 @@ export function fmtCountdown(ms) {
   const rest = pad(Math.floor((s % 86400) / 3600)) + ':' + pad(Math.floor((s % 3600) / 60)) + ':' + pad(s % 60);
   return d > 0 ? d + ' 天 ' + rest : rest;
 }
+/** 宽限期倒计时：< 1 小时显示 MM:SS，否则显示完整倒计时 */
+export function fmtHoldRemaining(ms) {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  if (s < 3600) return pad(Math.floor(s / 60)) + ':' + pad(s % 60);
+  return fmtCountdown(s * 1000);
+}
+export function fmtApproxRelease(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return null;
+  const diff = ms - Date.now();
+  if (diff <= 60_000) return '最早 1 分钟内可能释放';
+  const mins = Math.ceil(diff / 60_000);
+  if (mins < 60) return '最早约 ' + mins + ' 分钟后可能释放';
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return '最早约 ' + hours + ' 小时' + (remMins > 0 ? ' ' + remMins + ' 分钟' : '') + '后可能释放';
+}
 /** ms -> datetime-local 输入框的值 */
 export function toLocalInput(ms) {
   if (ms == null) return '';
@@ -219,6 +237,30 @@ export function parseLdcInput(str) {
   return cents;
 }
 
+export const CREDIT_LOGIN_URL = 'https://credit.linux.do/login';
+
+export function isRecipientNotFoundHold(prize) {
+  return prize?.reward_type === 'ldc' &&
+    prize.payout_status === 'failed' &&
+    prize.payout_error_code === 'recipient_not_found';
+}
+
+export function hasTimedHold(prize) {
+  return isRecipientNotFoundHold(prize) &&
+    typeof prize.hold_expires_at === 'number' &&
+    Number.isFinite(prize.hold_expires_at);
+}
+
+/** 金额为空（发放中或未到账屏蔽）时返回平静占位文案，绝不格式化为 0.00 LDC */
+export function fmtLdcOrMask(prize) {
+  if (prize && typeof prize.amount_cents === 'number' && Number.isFinite(prize.amount_cents)) {
+    return fmtLdc(prize.amount_cents);
+  }
+  if (prize?.payout_status === 'pending') return '发放确认中';
+  if (prize?.payout_error_code === 'recipient_not_found') return '待激活揭晓';
+  return '到账后揭晓';
+}
+
 export const PAYOUT_STATUS = {
   paid: { label: '已到账', cls: 'jade' },
   pending: { label: '发放中', cls: 'gold' },
@@ -227,7 +269,10 @@ export const PAYOUT_STATUS = {
   cancelled: { label: '已取消', cls: 'dim' },
 };
 
-export function payoutChip(status) {
+export function payoutChip(status, prize) {
+  if (prize && hasTimedHold(prize)) {
+    return h('span.chip.gold', '待激活预留');
+  }
   const meta = PAYOUT_STATUS[status] || { label: status || '未知', cls: 'dim' };
   return h('span.chip', { class: meta.cls }, meta.label);
 }

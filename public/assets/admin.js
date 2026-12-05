@@ -8,7 +8,18 @@ const app = document.getElementById('app');
 const nav = document.getElementById('nav');
 let me = null;
 let ldcConfigured = null;
+let defaultLdcHoldMinutes = 10;
 let abnormalFilterState = { campaignId: null, enabled: false };
+
+function syncDefaultHold(res) {
+  if (typeof res?.default_ldc_hold_minutes === 'number' && Number.isFinite(res.default_ldc_hold_minutes)) {
+    defaultLdcHoldMinutes = res.default_ldc_hold_minutes;
+  }
+}
+const campaignHeldCount = (c) => Math.max(0, Number(c?.ldc_held_count ?? c?.stats?.ldc?.held_count) || 0);
+const campaignHoldMinutes = (c) => (typeof c?.ldc_hold_minutes === 'number' ? c.ldc_hold_minutes : null);
+const campaignEffectiveHoldMinutes = (c) =>
+  Number(c?.ldc_effective_hold_minutes) || campaignHoldMinutes(c) || defaultLdcHoldMinutes;
 
 
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
@@ -79,6 +90,7 @@ async function renderList() {
   try { res = await api('/api/admin/campaigns'); } catch (e) { mount(body, h('div.empty', e.message)); return; }
   const { campaigns } = res;
   if (typeof res.ldc_configured === 'boolean') ldcConfigured = res.ldc_configured;
+  syncDefaultHold(res);
   mount(banner, ldcConfigBanner(ldcConfigured));
   if (!campaigns.length) {
     mount(body, h('div.empty', h('div.big', '还没有活动'), h('p', '点右上角「新建活动」，出一道谜题、发一批 CDK，或发一个 LDC 红包。')));
@@ -88,6 +100,7 @@ async function renderList() {
     h('thead', h('tr', ...['活动', '类型 / 奖励', '状态', '进度（已领/总数）', 'CDK（已用/总数）', '创建时间', ''].map((t) => h('th', t)))),
     h('tbody', ...campaigns.map((c) => {
       const isLdc = c.reward_type === 'ldc' && c.ldc != null;
+      const held = isLdc ? campaignHeldCount(c) : 0;
       const abnormal = isLdc && c.stats.ldc
         ? (c.stats.ldc.failed_count || 0) + (c.stats.ldc.uncertain_count || 0) + (c.stats.ldc.pending_count || 0)
         : 0;
@@ -99,6 +112,7 @@ async function renderList() {
         h('td', h('div.chips-row',
           ...chipFor(c),
           c.closed_at !== null && c.closed_at !== undefined ? h('span.chip.dim', closeReasonLabel(c.close_reason)) : null,
+          held > 0 ? h('span.chip.gold', '待激活 ' + held) : null,
           abnormal > 0 ? h('span.chip.warn', '异常 ' + abnormal) : null)),
         h('td.num', isLdc ? c.stats.claims + ' / ' + c.ldc.count : c.stats.prizes_claimed + ' / ' + c.stats.prizes_total),
         h('td.num', c.type === 'cdk' ? c.stats.cdks_used + ' / ' + c.stats.cdks_total : '—'),
@@ -117,7 +131,9 @@ async function renderCampaign(id, tab) {
   }
   const c = res.campaign;
   if (typeof res.ldc_configured === 'boolean') ldcConfigured = res.ldc_configured;
+  syncDefaultHold(res);
   const isLdc = c.reward_type === 'ldc';
+  const held = isLdc ? campaignHeldCount(c) : 0;
   const isClosed = c.closed_at !== null && c.closed_at !== undefined;
   const deleteBlocked = isLdc && (c.stats?.claims ?? 0) > 0;
   document.title = c.title + ' · 管理 · ' + SITE_NAME;
@@ -159,6 +175,7 @@ async function renderCampaign(id, tab) {
     const abnormalCount = (ls.failed_count || 0) + (ls.uncertain_count || 0) + (ls.pending_count || 0);
     const abnormalDetail = [
       ls.failed_count ? '失败 ' + ls.failed_count : null,
+      held > 0 ? '含预留 ' + held : null,
       ls.uncertain_count ? '待确认 ' + ls.uncertain_count : null,
       ls.pending_count ? '发放中 ' + ls.pending_count : null,
     ].filter(Boolean).join(' · ') || '无异常';
@@ -206,6 +223,8 @@ async function renderCampaign(id, tab) {
     h('div.chips-row.detail-chips',
       h('span.chip.gold', typeLabel(c.type)),
       isLdc && c.ldc ? h('span.chip.solid', 'LDC ' + (c.ldc.split_mode === 'random' ? '拼手气' : '定额') + ' · ' + fmtLdc(c.ldc.total_cents)) : null,
+      isLdc ? h('span.chip', '宽限期 ' + campaignEffectiveHoldMinutes(c) + ' 分钟') : null,
+      isLdc && held > 0 ? h('span.chip.gold', '待激活预留 ' + held) : null,
       c.style === 'gacha' ? h('span.chip', '扭蛋机') : null,
       ...chipFor(c),
       isClosed ? h('span.chip.dim', closeReasonLabel(c.close_reason) + ' · ' + fmtTime(c.closed_at)) : null,
@@ -270,13 +289,16 @@ function renderForumCard(c) {
 function renderEditor() {
   document.title = '新建活动 · ' + SITE_NAME;
   const banner = h('div', ldcConfigBanner(ldcConfigured));
-  page(h('a.back', { href: '#/' }, '← 活动列表'), h('div.admin-bar', h('h1', '新建活动')), banner, editorForm(null));
+  const form = editorForm(null);
+  page(h('a.back', { href: '#/' }, '← 活动列表'), h('div.admin-bar', h('h1', '新建活动')), banner, form);
   if (ldcConfigured === null) {
     api('/api/admin/campaigns').then((r) => {
       if (typeof r.ldc_configured === 'boolean') {
         ldcConfigured = r.ldc_configured;
         if (banner.isConnected) mount(banner, ldcConfigBanner(ldcConfigured));
       }
+      syncDefaultHold(r);
+      if (form.isConnected) form._syncDefaultHold?.(defaultLdcHoldMinutes);
     }).catch(() => { /* 忽略 */ });
   }
 }
@@ -300,6 +322,7 @@ function editorForm(c) {
     published: false,
     listed: true,
     ldc: null,
+    ldc_hold_minutes: null,
   };
   const rewardRadios = [['prize', '奖品池'], ['ldc', 'LDC 红包']].map(([rt, label]) =>
     h('label', h('input', { type: 'radio', name: 'reward_type', value: rt, checked: (v.reward_type || 'prize') === rt, disabled: !isNew }), label));
@@ -334,6 +357,14 @@ function editorForm(c) {
     listed: h('input', { type: 'checkbox', checked: v.listed }),
     ldcCount: h('input.input.mono', { type: 'number', min: '1', max: '1000', step: '1', value: v.ldc ? String(v.ldc.count) : '', placeholder: '1 - 1000', disabled: ldcLocked }),
     ldcAmount: h('input.input.mono', { type: 'text', inputmode: 'decimal', autocomplete: 'off', value: initAmountStr, placeholder: '例如：10.00', disabled: ldcLocked }),
+    ldcHoldMinutes: h('input.input.mono', {
+      type: 'number',
+      min: '1',
+      max: '1440',
+      step: '1',
+      value: campaignHoldMinutes(v) != null ? String(campaignHoldMinutes(v)) : '',
+      placeholder: '默认 ' + defaultLdcHoldMinutes + ' 分钟',
+    }),
   };
 
   const currentRewardType = () => rewardRadios.find((l) => l.querySelector('input').checked).querySelector('input').value;
@@ -425,6 +456,10 @@ function editorForm(c) {
   f.ldcCount.addEventListener('input', syncLdcUi);
   f.ldcAmount.addEventListener('input', syncLdcUi);
 
+  const holdHintText = (mins) =>
+    '收款人尚未登录积分站时保留名额的时长（1 至 1440 分钟）；留空跟随全局默认（当前 ' + mins + ' 分钟），随时可修改。';
+  const holdHintEl = h('div.hint', holdHintText(defaultLdcHoldMinutes));
+
   const ldcOnly = h('div.ldc-panel.span-2',
     h('div.field.span-2',
       h('div.label', 'LDC 红包分配方式'),
@@ -432,7 +467,8 @@ function editorForm(c) {
       ldcLocked ? h('div.hint', isClosed ? '活动已结束，红包金额与份数已锁定。' : '已有用户领取，红包金额与份数已锁定。') : null),
     h('div.field', h('label', '红包份数'), f.ldcCount, h('div.hint', '1 至 1000 份，每人限领 1 份')),
     h('div.field', h('div.field-head', amountLabelEl, basisSeg), f.ldcAmount, h('div.hint', '最多两位小数，单份不少于 0.01 LDC')),
-    ldcPreview);
+    ldcPreview,
+    h('div.field.span-2', h('label', '未激活宽限期（分钟）'), f.ldcHoldMinutes, holdHintEl));
 
   const riddleOnly = h('div.span-2', { style: { display: 'grid', gap: '18px' } },
     h('div.field', h('label', '谜面'), f.question),
@@ -517,6 +553,21 @@ function editorForm(c) {
       toast('结束时间要晚于开始时间', 'err');
       return;
     }
+    if (rewardType === 'ldc') {
+      const rawHold = f.ldcHoldMinutes.value.trim();
+      let holdMinutes = null;
+      if (rawHold !== '') {
+        if (!/^\d+$/.test(rawHold) || Number(rawHold) < 1 || Number(rawHold) > 1440) {
+          toast('未激活宽限期需为 1 至 1440 的整数分钟，或留空跟随默认', 'err');
+          f.ldcHoldMinutes.focus();
+          return;
+        }
+        holdMinutes = Number(rawHold);
+      }
+      if (isNew || holdMinutes !== campaignHoldMinutes(c)) {
+        body.ldc_hold_minutes = holdMinutes;
+      }
+    }
     if (rewardType === 'ldc' && (isNew || !ldcLocked)) {
       const calc = computeLdc();
       if (!calc.ok) {
@@ -540,6 +591,7 @@ function editorForm(c) {
         ? await api('/api/admin/campaigns', { method: 'POST', body })
         : await api('/api/admin/campaigns/' + c.id, { method: 'PATCH', body });
       if (typeof res.ldc_configured === 'boolean') ldcConfigured = res.ldc_configured;
+      syncDefaultHold(res);
       if (isNew) {
         if (rewardType === 'ldc') {
           toast(type === 'cdk' ? 'LDC 红包已创建，接下来生成 CDK' : 'LDC 红包活动已创建');
@@ -554,6 +606,10 @@ function editorForm(c) {
       }
     } catch (err) { restore(); toast(err.message, 'err'); }
   });
+  form._syncDefaultHold = (mins) => {
+    f.ldcHoldMinutes.placeholder = '默认 ' + mins + ' 分钟';
+    holdHintEl.textContent = holdHintText(mins);
+  };
   return form;
 }
 
@@ -771,6 +827,11 @@ async function renderClaims(c, box) {
           x.out_trade_no ? h('div.mono.faint.sub-meta', '单号：' + x.out_trade_no) : null,
           x.payout_error || x.payout_error_code
             ? h('div.ldc-err.sub-meta', (x.payout_error_code ? '[' + x.payout_error_code + '] ' : '') + (x.payout_error || ''))
+            : null,
+          st === 'failed' && x.payout_error_code === 'recipient_not_found' && typeof x.hold_expires_at === 'number'
+            ? (x.hold_expires_at <= Date.now()
+              ? h('div.ldc-err.sub-meta', '预留已到期，待清理')
+              : h('div.faint.sub-meta', '预留至 ' + fmtTime(x.hold_expires_at) + '，到期自动释放'))
             : null,
           x.paid_at ? h('div.faint.sub-meta', '到账 ' + fmtTime(x.paid_at)) : null),
         c.type === 'cdk' ? h('td.mono', x.cdk_code ?? '') : null,

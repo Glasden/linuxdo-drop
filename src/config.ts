@@ -6,6 +6,9 @@ export const DEFAULT_SITE_SUBTITLE = "每一颗都是一份福利";
 export const DEFAULT_SITE_FOOTER = "LINUX DO 网友福利站";
 export const DEFAULT_CARD_BRAND = "LINUX DO · DROP";
 export const DEFAULT_LDC_API_BASE = "https://credit.linux.do";
+export const DEFAULT_LDC_HOLD_GRACE_MINUTES = 10;
+export const LDC_HOLD_MIN_MINUTES = 1;
+export const LDC_HOLD_MAX_MINUTES = 1440;
 
 export type WorkerConfigKey = Exclude<keyof Env, "DB" | "ASSETS">;
 export type WorkerConfigInput = Partial<Record<WorkerConfigKey, string | undefined>>;
@@ -31,6 +34,7 @@ export const WORKER_CONFIG_FIELDS = [
   { key: "LDC_CLIENT_ID", group: "ldc", secret: true },
   { key: "LDC_CLIENT_SECRET", group: "ldc", secret: true },
   { key: "LDC_API_BASE", group: "ldc", secret: false, defaultValue: DEFAULT_LDC_API_BASE },
+  { key: "LDC_HOLD_GRACE_MINUTES", group: "ldc", secret: false, defaultValue: String(DEFAULT_LDC_HOLD_GRACE_MINUTES) },
 ] as const satisfies readonly WorkerConfigField[];
 
 export const WORKER_CONFIG_KEYS = WORKER_CONFIG_FIELDS.map(
@@ -65,6 +69,8 @@ export interface LdcConfig {
   clientSecret: string;
   apiBase: string;
   configured: boolean;
+  holdGraceMinutes: number;
+  holdGraceMs: number;
 }
 
 export const DEFAULT_SITE_CONFIG: Readonly<SiteConfig> = {
@@ -131,14 +137,25 @@ export function getAuthConfig(env: WorkerConfigInput): AuthConfig {
   };
 }
 
+export function parseLdcHoldGraceMinutes(value: string | undefined): number {
+  const parsed = positiveInteger(clean(value));
+  if (parsed !== null && parsed >= LDC_HOLD_MIN_MINUTES && parsed <= LDC_HOLD_MAX_MINUTES) {
+    return parsed;
+  }
+  return DEFAULT_LDC_HOLD_GRACE_MINUTES;
+}
+
 export function getLdcConfig(env: WorkerConfigInput): LdcConfig {
   const clientId = clean(env.LDC_CLIENT_ID);
   const clientSecret = clean(env.LDC_CLIENT_SECRET);
   const apiBase = clean(env.LDC_API_BASE).replace(/\/+$/, "") || DEFAULT_LDC_API_BASE;
+  const holdGraceMinutes = parseLdcHoldGraceMinutes(env.LDC_HOLD_GRACE_MINUTES);
   return {
     clientId,
     clientSecret,
     apiBase,
     configured: Boolean(clientId && clientSecret),
+    holdGraceMinutes,
+    holdGraceMs: holdGraceMinutes * 60_000,
   };
 }
