@@ -6,7 +6,10 @@ import {
 
 const app = document.getElementById('app');
 const nav = document.getElementById('nav');
+const crumbs = document.getElementById('crumbs');
 let me = null;
+/** 当前挂载的活动详情页：同一活动内切标签、操作后刷新都在这上面原地更新，不重建整页 */
+let view = null;
 let ldcConfigured = null;
 let defaultLdcHoldMinutes = 10;
 let abnormalFilterState = { campaignId: null, enabled: false };
@@ -31,14 +34,102 @@ function page(...children) {
   return el;
 }
 
+/** 顶栏面包屑：null 隐藏（列表页、登录页） */
+function setCrumb(label) {
+  if (!crumbs) return;
+  if (label == null) { crumbs.hidden = true; mount(crumbs); return; }
+  mount(crumbs,
+    h('a', { href: '#/' }, '活动管理'),
+    h('span.sep', { 'aria-hidden': 'true' }, '/'),
+    h('span.cur', { title: label }, label));
+  crumbs.hidden = false;
+}
+
+const backLink = () => h('a.back-pill', { href: '#/' }, h('span.arr', { 'aria-hidden': 'true' }, '←'), '活动列表');
+
 function route() {
   if (!me || !me.is_admin) return;
   const p = location.hash.replace(/^#/, '') || '/';
   let m;
   if (p === '/' || p === '') return renderList();
   if (p === '/new') return renderEditor(null);
-  if ((m = p.match(/^\/c\/(\d+)(?:\/(settings|prizes|cdks|claims))?$/))) return renderCampaign(Number(m[1]), m[2] || 'settings');
+  if ((m = p.match(/^\/c\/(\d+)(?:\/(settings|prizes|cdks|claims))?$/))) {
+    const id = Number(m[1]);
+    const tab = m[2] || 'settings';
+    // 同一活动内换标签（含浏览器前进/后退）：只换下方内容，标题、统计、链接都不动
+    if (view && view.id === id && view.holder.isConnected) return showTab(view, tab, { keep: true });
+    return renderCampaign(id, tab);
+  }
   go('#/');
+}
+
+/** 操作之后原地刷新当前活动（重新拉详情），停留在当前标签 */
+function refreshCampaign(id) {
+  const tab = view && view.id === id ? view.tab : 'settings';
+  return renderCampaign(id, tab, { refresh: true });
+}
+
+function normalizeTab(c, tab) {
+  if (tab === 'prizes' && c.reward_type === 'ldc') return 'settings';
+  if (tab === 'cdks' && c.type !== 'cdk') return 'settings';
+  return tab;
+}
+
+/** 标签切换用 replaceState：来回切标签不堆历史记录，浏览器后退一次就回到列表 */
+function onTabClick(e) {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  const href = e.currentTarget.getAttribute('href');
+  if (location.hash !== href) history.replaceState(history.state, '', href);
+  route();
+}
+
+function renderTab(c, tab, box) {
+  if (tab === 'settings') { mount(box, editorForm(c), renderForumCard(c)); return null; }
+  if (tab === 'prizes') return renderPrizes(c, box);
+  if (tab === 'cdks') return renderCdks(c, box);
+  return renderClaims(c, box);
+}
+
+/** 选中块滑到当前标签；animate=false 时直接就位（首次渲染、原地刷新） */
+function placeTabIndicator(tabsNav, animate) {
+  const ind = tabsNav.querySelector('.tabs-ind');
+  const cur = tabsNav.querySelector('a[aria-current="page"]');
+  if (!ind || !cur || !tabsNav.isConnected) return;
+  if (!animate) ind.style.transition = 'none';
+  ind.style.width = cur.offsetWidth + 'px';
+  ind.style.transform = 'translateX(' + cur.offsetLeft + 'px)';
+  if (!animate) { void ind.offsetWidth; ind.style.transition = ''; }
+  tabsNav.classList.add('has-ind');
+}
+
+/**
+ * 换标签内容。keep=true 时旧内容先留着（稍等变淡），新内容准备好再一次性替换，
+ * 页面高度不会塌成骨架屏，滚动位置和滚动条都不跳。
+ */
+function showTab(v, want, { keep = false, force = false } = {}) {
+  const tab = normalizeTab(v.c, want);
+  if (tab !== want) history.replaceState(history.state, '', '#/c/' + v.id + '/' + tab);
+  if (!force && tab === v.tab) return;
+  v.tab = tab;
+  for (const a of v.nav.querySelectorAll('a[data-tab]')) {
+    if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  }
+  placeTabIndicator(v.nav, !force);
+  const seq = ++v.seq;
+  const pane = h('div.tab-pane');
+  const task = renderTab(v.c, tab, pane);
+  const swap = () => {
+    if (seq !== v.seq || !v.content.isConnected) return;
+    v.content.classList.remove('is-loading');
+    v.content.removeAttribute('aria-busy');
+    mount(v.content, pane);
+  };
+  if (!task || !keep) { swap(); return; }
+  v.content.classList.add('is-loading');
+  v.content.setAttribute('aria-busy', 'true');
+  task.then(swap, swap);
 }
 
 function typeLabel(t) {
@@ -78,8 +169,24 @@ function toCsv(rows) { return '\ufeff' + rows.map((r) => r.map(csvCell).join(','
 function confirmAction(text) { return window.confirm(text); }
 
 /* ---------------- 列表 ---------------- */
+/** 列表整行可点：链接、按钮照常；拖选文字时不跳；中键或 Ctrl/⌘ 点击在新标签打开 */
+const ROW_SKIP = 'a, button, input, select, textarea, label';
+function onRowClick(e) {
+  const tr = e.target.closest('tr[data-href]');
+  if (!tr || e.target.closest(ROW_SKIP)) return;
+  if (e.type === 'click' ? e.button !== 0 : e.button !== 1) return;
+  if (String(getSelection() ?? '')) return;
+  if (e.type === 'auxclick' || e.ctrlKey || e.metaKey) window.open(location.pathname + location.search + tr.dataset.href, '_blank', 'noopener');
+  else location.hash = tr.dataset.href;
+}
+function onRowMouseDown(e) {
+  // 中键按下时不要出现浏览器的自动滚动图标
+  if (e.button === 1 && e.target.closest('tr[data-href]') && !e.target.closest(ROW_SKIP)) e.preventDefault();
+}
+
 async function renderList() {
   document.title = '活动管理 · ' + SITE_NAME;
+  setCrumb(null);
   const banner = h('div');
   const body = h('div', h('div.skeleton', { style: { height: '220px' } }));
   page(
@@ -98,13 +205,13 @@ async function renderList() {
   }
   mount(body, h('div.table-wrap', h('table.table',
     h('thead', h('tr', ...['活动', '类型 / 奖励', '状态', '进度（已领/总数）', 'CDK（已用/总数）', '创建时间', ''].map((t) => h('th', t)))),
-    h('tbody', ...campaigns.map((c) => {
+    h('tbody', { onclick: onRowClick, onauxclick: onRowClick, onmousedown: onRowMouseDown }, ...campaigns.map((c) => {
       const isLdc = c.reward_type === 'ldc' && c.ldc != null;
       const held = isLdc ? campaignHeldCount(c) : 0;
       const abnormal = isLdc && c.stats.ldc
         ? (c.stats.ldc.failed_count || 0) + (c.stats.ldc.uncertain_count || 0) + (c.stats.ldc.pending_count || 0)
         : 0;
-      return h('tr',
+      return h('tr.row-link', { dataset: { href: '#/c/' + c.id } },
         h('td', h('a.row-title', { href: '#/c/' + c.id }, c.title), h('div.faint.mono.sub-meta', '/c/' + c.slug)),
         h('td',
           h('div', typeShortLabel(c.type) + (c.style === 'gacha' ? ' · 扭蛋机' : '')),
@@ -122,13 +229,32 @@ async function renderList() {
 }
 
 /* ---------------- 活动详情 ---------------- */
-async function renderCampaign(id, tab) {
-  const holder = page(h('div.skeleton', { style: { height: '160px' } }));
+async function renderCampaign(id, tab, { refresh = false } = {}) {
+  const inPlace = refresh && view && view.id === id && view.holder.isConnected;
+  let holder;
+  if (inPlace) {
+    holder = view.holder;
+    // 刷新期间旧内容稍等变淡，表示正在更新
+    view.content.classList.add('is-loading');
+    view.content.setAttribute('aria-busy', 'true');
+  } else {
+    view = null;
+    setCrumb(null);
+    holder = page(h('div.skeleton', { style: { height: '160px' } }));
+  }
   let res;
   try { res = await api('/api/admin/campaigns/' + id); } catch (e) {
+    if (!holder.isConnected) return;
+    if (inPlace) {
+      view.content.classList.remove('is-loading');
+      view.content.removeAttribute('aria-busy');
+      toast(e.message, 'err');
+      return;
+    }
     mount(holder, h('div.empty', h('div.big', e.status === 404 ? '活动不存在' : '加载失败'), h('p', e.message), h('p', { style: { 'margin-top': '14px' } }, h('a.btn', { href: '#/' }, '返回列表'))));
     return;
   }
+  if (!holder.isConnected) return; // 加载期间已经离开这个页面
   const c = res.campaign;
   if (typeof res.ldc_configured === 'boolean') ldcConfigured = res.ldc_configured;
   syncDefaultHold(res);
@@ -143,7 +269,7 @@ async function renderCampaign(id, tab) {
     try {
       await api('/api/admin/campaigns/' + id, { method: 'PATCH', body: { published: !c.published } });
       toast(c.published ? '已取消发布' : '已发布');
-      renderCampaign(id, tab);
+      refreshCampaign(id);
     } catch (err) { restore(); toast(err.message, 'err'); }
   };
   const closeCampaign = async (e) => {
@@ -152,7 +278,7 @@ async function renderCampaign(id, tab) {
     try {
       const r = await api('/api/admin/campaigns/' + id + '/close', { method: 'POST', body: {} });
       toast(r.already_closed ? '活动已处于结束状态' : '已结束活动，收回余量 ' + fmtLdc(r.reclaimed_cents));
-      renderCampaign(id, tab);
+      refreshCampaign(id);
     } catch (err) { restore(); toast(err.message, 'err'); }
   };
   const del = async (e) => {
@@ -165,8 +291,6 @@ async function renderCampaign(id, tab) {
   if (!isLdc) tabs.push(['prizes', '奖品 · ' + c.stats.prizes_total]);
   if (c.type === 'cdk') tabs.push(['cdks', 'CDK · ' + c.stats.cdks_total]);
   tabs.push(['claims', '领取记录 · ' + c.stats.claims]);
-  if (tab === 'prizes' && isLdc) tab = 'settings';
-  if (tab === 'cdks' && c.type !== 'cdk') tab = 'settings';
 
   const statsNodes = [];
   if (isLdc && c.stats.ldc) {
@@ -187,7 +311,11 @@ async function renderCampaign(id, tab) {
       isClosed
         ? stat('未领/已收回', fmtLdc(ls.reclaimed_cents), {
           sm: true,
-          sub: '已收回 · 未领 ' + fmtLdc(ls.unclaimed_cents) + (ls.cancelled_cents > 0 ? ' + 取消 ' + fmtLdc(ls.cancelled_cents) : ''),
+          // 为 0 的项不写，免得副文案折成两行
+          sub: ['已收回', [
+            ls.unclaimed_cents > 0 ? '未领 ' + fmtLdc(ls.unclaimed_cents) : null,
+            ls.cancelled_cents > 0 ? '取消 ' + fmtLdc(ls.cancelled_cents) : null,
+          ].filter(Boolean).join(' + ')].filter(Boolean).join(' · '),
         })
         : stat('未领/已收回', fmtLdc((ls.unclaimed_cents || 0) + (ls.cancelled_cents || 0)), {
           sm: true,
@@ -202,9 +330,13 @@ async function renderCampaign(id, tab) {
   if (c.type === 'cdk') statsNodes.push(stat('CDK 已用 / 总数', c.stats.cdks_used + ' / ' + c.stats.cdks_total));
 
   const publishBlocked = isClosed && !c.published;
-  const content = h('div');
+  const tabsNav = h('nav.tabs', { 'aria-label': '活动视图' },
+    h('span.tabs-ind', { 'aria-hidden': 'true' }),
+    ...tabs.map(([k, label]) => h('a', { href: '#/c/' + id + '/' + k, dataset: { tab: k }, onclick: onTabClick }, label)));
+  // 原地刷新时沿用原内容容器：旧内容留到新内容就绪再替换
+  const content = inPlace ? view.content : h('div.tab-content');
   mount(holder,
-    h('a.back', { href: '#/' }, '← 活动列表'),
+    backLink(),
     ldcConfigBanner(ldcConfigured),
     h('div.admin-bar',
       h('h1', c.title),
@@ -231,12 +363,14 @@ async function renderCampaign(id, tab) {
       c.min_trust_level ? h('span.chip', '≥ ' + tlLabel(c.min_trust_level)) : null),
     h('div.link-box', h('span', publicUrl), h('button.btn.sm', { type: 'button', onclick: () => copyText(publicUrl, '链接已复制') }, '复制链接'), h('a.btn.sm.ghost', { href: publicUrl, target: '_blank', rel: 'noopener' }, '打开 ↗')),
     h('div.stats', ...statsNodes),
-    h('nav.tabs', ...tabs.map(([k, label]) => h('a', { href: '#/c/' + id + '/' + k, 'aria-current': k === tab ? 'page' : undefined }, label))),
+    tabsNav,
     content);
-  if (tab === 'settings') mount(content, editorForm(c), renderForumCard(c));
-  else if (tab === 'prizes') renderPrizes(c, content);
-  else if (tab === 'cdks') renderCdks(c, content);
-  else renderClaims(c, content);
+  if (inPlace) Object.assign(view, { c, nav: tabsNav });
+  else view = { id, c, tab: null, holder, content, nav: tabsNav, seq: 0 };
+  setCrumb(c.title);
+  showTab(view, inPlace ? view.tab : tab, { keep: inPlace, force: true });
+  // 网络字体晚到会改变标签宽度，到了之后把选中块重新对齐
+  if (!inPlace) document.fonts?.ready.then(() => placeTabIndicator(tabsNav, false));
 }
 
 function stat(k, v, { sub, cls, sm } = {}) {
@@ -290,7 +424,8 @@ function renderEditor() {
   document.title = '新建活动 · ' + SITE_NAME;
   const banner = h('div', ldcConfigBanner(ldcConfigured));
   const form = editorForm(null);
-  page(h('a.back', { href: '#/' }, '← 活动列表'), h('div.admin-bar', h('h1', '新建活动')), banner, form);
+  page(backLink(), h('div.admin-bar', h('h1', '新建活动')), banner, form);
+  setCrumb('新建活动');
   if (ldcConfigured === null) {
     api('/api/admin/campaigns').then((r) => {
       if (typeof r.ldc_configured === 'boolean') {
@@ -602,7 +737,7 @@ function editorForm(c) {
         }
       } else {
         toast('已保存');
-        go('#/c/' + res.campaign.id + '/settings');
+        refreshCampaign(res.campaign.id);
       }
     } catch (err) { restore(); toast(err.message, 'err'); }
   });
@@ -631,7 +766,7 @@ async function renderPrizes(c, box) {
         added += r.added;
       }
       toast('已导入 ' + added + ' 份奖品');
-      renderCampaign(c.id, 'prizes');
+      refreshCampaign(c.id);
     } catch (err) { restore(); toast(err.message, 'err'); }
   });
   mount(box, h('div.split',
@@ -721,7 +856,7 @@ async function renderCdks(c, box) {
         h('button.btn.sm', { type: 'button', onclick: () => download('cdk-' + c.slug + '.csv', toCsv([['code', 'used', 'username', 'used_at'], ...cdks.map((k) => [k.code, k.used ? 'yes' : 'no', k.used_by?.username ?? '', k.used_at ? new Date(k.used_at).toISOString() : ''])])) }, '导出 CSV')),
       h('div.table-wrap', h('table.table', h('thead', h('tr', h('th', 'CDK'), h('th', '状态'), h('th', '兑换人'), h('th', ''))), tbody)));
   }
-  loadList();
+  await loadList();
 }
 
 /* ---------------- 领取记录 ---------------- */
@@ -762,7 +897,7 @@ async function renderClaims(c, box) {
       const st = r.claim?.payout_status;
       if (r.already_paid || st === 'paid') toast(r.already_paid ? '该记录已到账' : '重试发放成功');
       else toast('重试结果：' + (PAYOUT_STATUS[st]?.label || st || '已更新'), st === 'failed' || st === 'uncertain' ? 'err' : '');
-      renderCampaign(c.id, 'claims');
+      refreshCampaign(c.id);
     } catch (err) { restore(); toast(err.message, 'err'); }
   };
 
@@ -775,7 +910,7 @@ async function renderClaims(c, box) {
       const body = tradeNo ? { action: 'mark_paid', trade_no: tradeNo } : { action: 'mark_paid' };
       await api('/api/admin/claims/' + x.id + '/resolve', { method: 'POST', body });
       toast('已标记为已到账');
-      renderCampaign(c.id, 'claims');
+      refreshCampaign(c.id);
     } catch (err) { restore(); toast(err.message, 'err'); }
   };
 
@@ -786,7 +921,7 @@ async function renderClaims(c, box) {
     try {
       await api('/api/admin/claims/' + x.id + '/resolve', { method: 'POST', body: { action: 'cancel' } });
       toast('已取消发放');
-      renderCampaign(c.id, 'claims');
+      refreshCampaign(c.id);
     } catch (err) { restore(); toast(err.message, 'err'); }
   };
 
@@ -861,7 +996,7 @@ async function renderClaims(c, box) {
       summaryEl,
       h('label.check', onlyAbnormal, '仅看异常/待确认（' + abnormalCount + '）'),
       h('span.grow'),
-      h('button.btn.sm.ghost', { type: 'button', onclick: () => renderCampaign(c.id, 'claims') }, '刷新'),
+      h('button.btn.sm.ghost', { type: 'button', onclick: () => refreshCampaign(c.id) }, '刷新'),
       h('button.btn.sm', { type: 'button', onclick: () => download('claims-' + c.slug + '.csv', toCsv(csvRows())) }, '导出 CSV')),
     h('div.table-wrap', h('table.table',
       h('thead', h('tr', ...['用户', '金额', '发放状态', '流水 / 诊断', c.type === 'cdk' ? 'CDK' : null, 'IP', '时间', '操作'].filter(Boolean).map((t) => h('th', t)))),
