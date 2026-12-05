@@ -18,7 +18,7 @@
   - **直接领取**：登录并满足信任等级要求即可一键领取。
 - **两种奖励类型**：
   - **常规奖品池**：后台批量导入奖品内容，每人每个活动限领一份。
-  - **LDC 红包（可选）**：接入 LINUX DO Credit，支持**等额**与**拼手气随机**拆分；内置发放失败重试、不确定状态（`uncertain`）人工核对，以及活动过期或手动关闭后自动回收未领金额（定时巡检）。
+  - **LDC 红包（可选）**：接入 LINUX DO Credit，支持**定额**与**拼手气随机**拆分；内置未激活账户宽限期预留与超时自动释放回池（可主动放弃、防反复占坑）、发放失败重试、不确定状态（`uncertain`）人工核对，以及活动过期或手动关闭后自动回收未领金额（定时巡检）。
 - **登录与后台**：使用 LINUX DO Connect OAuth 登录，可按活动限制最低信任等级（TL0–TL4）。管理员由 `ADMIN_USER_IDS`（逗号分隔的 LINUX DO 用户 ID）控制，在 `/admin` 管理活动、奖品、CDK、领取记录与 LDC 红包结算。
 - **双视觉样式**：建活动时选择，发布后也可随时切换（只影响前台展示）——**胶囊池**（暗房胶囊堆）和**扭蛋机**（玻璃球仓，领取时转旋钮出蛋）。支持 WebGL2 与 2D 自动降级，遵守 `prefers-reduced-motion` 与严格 CSP。
 - **论坛动态 SVG 卡片**：已发布活动自动生成 `/card/<slug>.svg` 扭蛋机状态卡片，可在后台一键复制 `<picture>` 嵌入代码发帖。
@@ -30,7 +30,7 @@
 | --- | --- |
 | `src/` | 核心业务逻辑（Worker 兼容）：路由、统一配置（`config.ts`）、OAuth、活动/领取、LDC 红包、管理接口、论坛 SVG 卡片 |
 | `server/` | 本地自托管运行时：基于 Node.js 内置 `node:sqlite` 的 D1 兼容层（`sqlite-d1.ts`）、统一配置加载（`config-loader.ts`）、静态资源与 `_headers` 规则服务（`assets.ts`）、HTTP 服务与定时结算（`app.ts` / `index.ts`）、独立迁移入口（`migrate.ts`）与测试（`local.test.ts`） |
-| `migrations/` | SQLite / D1 表结构迁移（`0001_initial.sql`、`0002_campaign_style.sql`、`0003_ldc_redpackets.sql`） |
+| `migrations/` | SQLite / D1 表结构迁移（`0001_initial.sql`、`0002_campaign_style.sql`、`0003_ldc_redpackets.sql`、`0004_ldc_hold_grace.sql`） |
 | `public/` | 前端（原生 ES modules，无构建步骤）：`index.html` 前台、`admin.html` 后台、`_headers` 安全头与缓存策略 |
 | `public/assets/pool/` | 胶囊池（`physics.js`、`stage.js`、`flat.js`、`palette.js`）与扭蛋机（`gacha-physics.js`、`gacha-core.js`、`gacha-floor.js`、`gacha.js`） |
 | `public/assets/vendor/` | 随仓库提交的第三方静态资源：裁剪版 three.js、Archivo / Geist Mono 字体（`npm run vendor` 生成） |
@@ -65,12 +65,13 @@ cp config.env.example config.env
 | **LDC 红包（可选）** | `LDC_CLIENT_ID` | `""` | LINUX DO Credit 商户应用 Client ID（留空则不启用 LDC 红包） |
 | | `LDC_CLIENT_SECRET` | `""` | LINUX DO Credit 商户应用 Client Secret |
 | | `LDC_API_BASE` | `https://credit.linux.do` | LDC 接口地址，通常保持默认即可 |
+| | `LDC_HOLD_GRACE_MINUTES` | `10` | 未激活积分站时的名额宽限保留时长（分钟，`1`–`1440`，非法值回退 `10`）；可在 `/admin` 按活动单独覆盖 |
 | **本地 / VPS 自托管** | `HOST` | `127.0.0.1` | 监听地址（反向代理后填 `127.0.0.1`，容器或直连监听填 `0.0.0.0`） |
 | | `PORT` | `8787` | 监听端口 |
 | | `DB_PATH` | `./data/cdk.sqlite` | SQLite 数据库文件路径（启动时自动创建父目录并执行迁移） |
 | | `PUBLIC_ORIGIN` | `""` | 可选，对外公开根地址（如 `https://cdk.example.com`），用于 OAuth 回调与论坛卡片链接 |
 | | `TRUST_PROXY` | `0` | 设为 `1` 时信任反代传入的 `X-Forwarded-Proto` / `X-Forwarded-Host` |
-| | `LDC_SETTLE_INTERVAL_SECONDS` | `300` | 过期 LDC 红包自动回收巡检周期（秒） |
+| | `LDC_SETTLE_INTERVAL_SECONDS` | `300` | LDC 红包定时巡检周期（秒）：清理超时未激活预留、超时 `pending` 置 `uncertain` 及到期活动自动回收 |
 | **Cloudflare 部署（可选）** | `CF_WORKER_NAME` | `cdk` | Worker 名称（供 `npm run config:sync` 生成 `wrangler.local.jsonc`） |
 | | `CF_D1_DATABASE_NAME` | `cdk` | D1 数据库名称 |
 | | `CF_D1_DATABASE_ID` | `""` | D1 数据库 ID（通过 `npx wrangler d1 create cdk` 获取） |
@@ -105,7 +106,7 @@ npm run build:local
 npm run start:local
 ```
 
-服务启动时会自动创建 `DB_PATH` 所在目录并执行 `migrations/` 下的 SQLite 迁移（幂等），同时按 `LDC_SETTLE_INTERVAL_SECONDS` 定时执行过期 LDC 红包回收。
+服务启动时会自动创建 `DB_PATH` 所在目录并执行 `migrations/` 下的 SQLite 迁移（幂等），同时按 `LDC_SETTLE_INTERVAL_SECONDS` 定时巡检超时未激活预留、超时 `pending` 记录与到期 LDC 红包回收。
 
 - 指定其他配置文件路径：`node dist/server.mjs --config /path/to/config.env` 或设置 `CONFIG_FILE`。
 - 仅执行数据库迁移而不启动服务：`npm run migrate:local`。
@@ -234,6 +235,27 @@ npm test                  # Cloudflare Workers pool + D1 集成测试
 npm run test:local        # Node.js + SQLite 适配器与本地服务端集成测试
 ```
 
+## LDC 红包与未激活宽限期
+
+当活动奖励类型为 LDC 红包时，系统在领取瞬间同步调用 `POST /lpay/distribute` 向用户的 LINUX DO Credit 账户发款。针对尚未在积分站初始化账户的场景（如首次使用的普通账号、未开通积分站的 TL≤2 青春版账号，或刚改过 LINUX DO 用户名尚未刷新本站登录态的账号），系统内置了宽限期预留与自动释放机制：
+
+- **全局与按活动配置宽限期**：
+  - 全局默认值由 `LDC_HOLD_GRACE_MINUTES` 控制（默认 `10` 分钟，有效范围 `1`–`1440` 整数；在 Cloudflare 部署中属于普通变量，可通过 `npm run config:sync` 写入 `wrangler.local.jsonc` 的 `vars`）。
+  - 在 `/admin` 创建或编辑 LDC 活动时，可通过「未激活宽限期（分钟）」为单个活动单独覆写（留空则跟随全局默认）；**即使活动已有领取记录导致总金额与份数被锁定，该宽限期配置仍可随时调整**。
+- **宽限期预留与延迟揭晓**：
+  - 首次领取遇到上游返回 `HTTP 400: 收款人不存在`（`recipient_not_found`）时，系统为该用户保留当前名额至「领取时间 + 宽限期」（重试领款不会延长到期时间），并在活动页与 `/me` 展示实时倒计时、前往 [credit.linux.do/login](https://credit.linux.do/login) 激活入口、重登刷新用户名链接及重试领款按钮。
+  - 为避免误导与拼手气重抽套利，所有未到账的 LDC 领取记录（`pending` 及所有 `failed` 状态）对前台统一隐藏具体金额（`amount_cents: null`、`content: null`）并跳过 3D 揭晓动画，待真正到账（`paid`）后再揭晓金额并播放开奖动画；管理后台始终显示完整金额与诊断信息用于核对。
+- **超时自动释放与主动放弃**：
+  - 宽限期到期后名额自动退回奖池：前台/后台读接口按时间实时过滤生效，写入路径执行懒清理，并由 Cloudflare Cron（每 5 分钟）或本地自托管定时巡检原子兜底。若是 CDK 红包，对应 CDK 也会一并释放回可用状态；若活动已经关闭，系统会在同一原子事务中同步重算回收金额（`reclaimed_cents`）。
+  - 用户也可以在宽限期内主动点击「放弃并释放名额」（`POST /api/campaigns/:slug/release`）立即将名额退回奖池。
+  - 当活动暂无空闲名额但存在未到期预留时，首页列表、活动页与论坛动态 SVG 卡片（`/card/<slug>.svg`）会展示「待激活」提示而非直接标为「已领完」，活动页每 15 秒自动同步并在名额释放后恢复可领状态。
+- **防反复占坑**：
+  - 系统通过 `ldc_hold_releases` 表记录已释放的预留，**同一活动每人仅享有 1 次宽限期预留机会**。
+  - 名额释放后，若用户已激活积分站，再次领取可直接正常到账；若仍未激活再次触发 `recipient_not_found`，则 0 秒即时回滚（不锁名额也不消耗 CDK）、计入限流尝试（`attempts`）并返回 `HTTP 409 recipient_not_found`。
+- **升级兼容性与安全边界**：
+  - 升级执行 `migrations/0004_ldc_hold_grace.sql` 时，迁移前的存量 LDC 领取记录会自动标记 `hold_exempt = 1`，**不参与超时自动释放与自助释放**，保留原有手动重试与后台人工处理行为（即使后续重试经历其他错误再次回到 `recipient_not_found` 亦保持豁免）。
+  - 自动释放与主动放弃严格限定于 `payout_status = 'failed'`、`payout_error_code = 'recipient_not_found'` 且 `hold_exempt = 0` 的定时预留记录，绝不触碰 `pending`、`uncertain`、`paid`、`cancelled` 或其他失败类型（如 `insufficient_balance`、`username_mismatch`、`auth_failed`）；同时通过 `payout_attempts` 尝试序号栅栏防止延迟返回覆盖后续重试结果。
+
 ## 前端：胶囊池
 
 每一份奖品是一颗胶囊，每个活动是一间装着胶囊的暗房，库存和状态直接用物理表现：
@@ -281,7 +303,7 @@ npm run test:local        # Node.js + SQLite 适配器与本地服务端集成�
 
 在 `/admin` 打开单个活动的「设置」页，可在「论坛卡片」区实时预览并点击「复制」，将 `<picture>` 嵌入代码粘贴到论坛帖子编辑器。
 
-- 绘制逻辑位于 `src/card.ts`：统一绘制为正面 2D 扭蛋机（与 `flat.js` / `gacha-core.js` 尺寸一致，配色与空壳落点按 slug 与站内保持一致），角标文字由 `CARD_BRAND` 控制。
+- 绘制逻辑位于 `src/card.ts`：统一绘制为正面 2D 扭蛋机（与 `flat.js` / `gacha-core.js` 尺寸一致，配色与空壳落点按 slug 与站内保持一致），角标文字由 `CARD_BRAND` 控制；LDC 红包在空闲份数为 `0` 但仍有未到期宽限预留时显示「待激活」状态。
 - SVG 作为图片展示时无法加载外链资源或运行脚本：数字与拉丁字母使用内嵌 base64 的 Archivo / Geist Mono 字体子集（`src/card-fonts.ts`，约 7.5 KB），中文使用系统字体；标题自动折行（最多两行），时间按 UTC+8 展示。
 
 ## 致谢
