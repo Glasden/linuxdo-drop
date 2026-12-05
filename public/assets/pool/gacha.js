@@ -164,7 +164,9 @@ export class GachaView extends GachaCore {
     const black = M(new T.MeshStandardMaterial({ color: 0x060608, roughness: 1 }));
     const knob = M(new T.MeshPhysicalMaterial({ color: st.accent, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.1 }));
     const glow = M(new T.MeshBasicMaterial({ color: st.accent.clone(), toneMapped: false }));
-    const smoke = M(new T.MeshPhysicalMaterial({ color: 0x2a2c33, roughness: 0.15, clearcoat: 1, transparent: true, opacity: 0.6, depthWrite: false, side: T.DoubleSide }));
+    // 挡板是一张平面，环境贴图又只按方向取样：太亮太光滑的话，翻到一半时整块会同时照到顶上的柔光箱，一闪一白。
+    // 糙一点、反射弱一点，翻起来只是一层慢慢起落的光泽（specularIntensity 而不是 envMapIntensity：用场景环境时后者会被换成 environmentIntensity）
+    const smoke = M(new T.MeshPhysicalMaterial({ color: 0x2a2c33, roughness: 0.45, specularIntensity: 0.35, clearcoat: 0.3, clearcoatRoughness: 0.4, transparent: true, opacity: 0.6, depthWrite: false, side: T.DoubleSide }));
 
     const root = new T.Group();
     // 底座：车削的圆柱，圆润的肩；下面一圈墨色的托
